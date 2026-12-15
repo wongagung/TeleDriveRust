@@ -1,0 +1,30 @@
+[package]
+name = "tele2drive-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tele2drive-core = { path = "../core" }
+tele2drive-mount = { path = "../mount" }
+eframe.workspace = true
+egui.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+rfd = "0.15"
+tray-icon = "0.19"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+uuid.workspace = true
+qrcode.workspace = true
+sha2.workspace = true
+hex.workspace = true
+walkdir = "2"
+
+[build-dependencies]
+winresource = "0.1"
+
+[features]
+default = []
+winfsp-native = ["tele2drive-mount/winfsp-native"]

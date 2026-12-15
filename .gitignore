@@ -1,0 +1,9 @@
+/target
+/dist
+**/*.rs.bk
+*.pdb
+*.session
+*.db
+*.db-shm
+*.db-wal
+.env

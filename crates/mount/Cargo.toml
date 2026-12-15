@@ -1,0 +1,19 @@
+[package]
+name = "tele2drive-mount"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tele2drive-core = { path = "../core" }
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+
+winfsp = { workspace = true, optional = true }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_LibraryLoader"], optional = true }
+
+[features]
+default = []
+winfsp-native = ["dep:winfsp", "dep:windows"]

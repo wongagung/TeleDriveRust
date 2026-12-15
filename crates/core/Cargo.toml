@@ -1,0 +1,38 @@
+[package]
+name = "tele2drive-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+sha2.workspace = true
+hex.workspace = true
+directories.workspace = true
+notify.workspace = true
+
+aes.workspace = true
+ctr.workspace = true
+aes-gcm.workspace = true
+scrypt.workspace = true
+rand.workspace = true
+zeroize.workspace = true
+
+rusqlite.workspace = true
+keyring.workspace = true
+
+# Optional live MTProto client (enabled by default; can be toggled for offline core tests)
+grammers-client = { workspace = true, optional = true }
+grammers-session = { workspace = true, optional = true }
+grammers-crypto = { workspace = true, optional = true }
+
+[features]
+default = ["telegram-mtproto"]
+telegram-mtproto = ["dep:grammers-client", "dep:grammers-session", "dep:grammers-crypto"]
