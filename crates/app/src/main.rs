@@ -184,6 +184,10 @@ impl Tele2DriveApp {
             cache_dir: data_dir.join("cache"),
             cache_limit_mb: config.cache_limit_mb,
         });
+        worker.send(WorkerCommand::CheckUpdate {
+            repo: "wongagung/TeleDriveRust".to_string(),
+            current_version: env!("CARGO_PKG_VERSION").to_string(),
+        });
 
         let (watch_tx, watch_rx) = std_mpsc::channel();
         let folder_watcher = FolderWatcher::start(&config.watch_folders, watch_tx.clone()).ok();
