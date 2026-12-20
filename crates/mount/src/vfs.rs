@@ -265,8 +265,9 @@ impl VirtualFsBackend for SqliteVfsBackend {
             return Ok(f.read(buf)?);
         }
 
-        // Large files (> 8 MiB): stream 512 KiB chunks on demand with in-memory LRU cache!
+        // Large uncompressed files (> 8 MiB): stream 512 KiB chunks on demand with in-memory LRU cache!
         if file_record.size > STREAMING_THRESHOLD_BYTES
+            && !file_record.compressed
             && let Some(hooks) = &self.hooks
         {
             let mut copied = 0usize;

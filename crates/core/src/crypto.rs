@@ -5,6 +5,7 @@ use ctr::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use rand::RngCore;
 use scrypt::{Params as ScryptParams, scrypt};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{CoreError, Result};
@@ -166,6 +167,66 @@ pub fn decrypt_blob_gcm(master_key: &MasterKey, data: &[u8]) -> Result<Vec<u8>> 
         .map_err(|_| CoreError::Crypto("failed to decrypt snapshot (wrong master key?)".into()))
 }
 
+/// Export a human-readable Recovery Key with a 2-byte SHA-256 checksum:
+/// `T2D-XXXX-XXXX-...` (34 bytes = 68 hex chars = 17 groups of 4).
+pub fn export_recovery_key(master_key: &MasterKey) -> String {
+    let mut payload = Vec::with_capacity(34);
+    payload.extend_from_slice(master_key.as_bytes());
+    let hash = Sha256::digest(master_key.as_bytes());
+    payload.push(hash[0]);
+    payload.push(hash[1]);
+
+    let hex_upper = hex::encode_upper(&payload);
+    let mut out = String::from("T2D");
+    for chunk in hex_upper.as_bytes().chunks(4) {
+        out.push('-');
+        out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+    }
+    out
+}
+
+/// Parse and verify a Recovery Key exported by `export_recovery_key`.
+pub fn import_recovery_key(code: &str) -> Result<MasterKey> {
+    let cleaned: String = code
+        .trim()
+        .strip_prefix("T2D")
+        .or_else(|| code.trim().strip_prefix("t2d"))
+        .unwrap_or(code.trim())
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+
+    let decoded = hex::decode(&cleaned)
+        .map_err(|_| CoreError::Crypto("invalid recovery key format".into()))?;
+    if decoded.len() != 34 {
+        return Err(CoreError::Crypto(
+            "invalid recovery key length (expected 68 hex chars)".into(),
+        ));
+    }
+
+    let key_slice = &decoded[..32];
+    let hash = Sha256::digest(key_slice);
+    if decoded[32] != hash[0] || decoded[33] != hash[1] {
+        return Err(CoreError::Crypto(
+            "recovery key checksum mismatch (check for typos)".into(),
+        ));
+    }
+
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(key_slice);
+    Ok(MasterKey::from_bytes(bytes))
+}
+
+/// Recover a `MasterKey` from a Recovery Key and re-wrap it with a new password.
+pub fn rewrap_with_recovery_key(
+    recovery_code: &str,
+    new_password: &str,
+) -> Result<(MasterKey, WrappedMasterKey)> {
+    let mk = import_recovery_key(recovery_code)?;
+    let wrapped = WrappedMasterKey::wrap(&mk, new_password)?;
+    Ok((mk, wrapped))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +276,28 @@ mod tests {
 
         let wrong_key = MasterKey::generate();
         assert!(decrypt_blob_gcm(&wrong_key, &enc).is_err());
+    }
+
+    #[test]
+    fn recovery_key_roundtrip_and_checksum_validation() {
+        let key = MasterKey::generate();
+        let code = export_recovery_key(&key);
+        assert!(code.starts_with("T2D-"));
+
+        let restored = import_recovery_key(&code).unwrap();
+        assert_eq!(key.as_bytes(), restored.as_bytes());
+
+        // Typo in last char must fail checksum
+        let mut bad = code.clone();
+        let replacement = if bad.ends_with('0') { '1' } else { '0' };
+        bad.pop();
+        bad.push(replacement);
+        assert!(import_recovery_key(&bad).is_err());
+
+        // Rewrap with new password
+        let (mk2, wrapped2) = rewrap_with_recovery_key(&code, "new-pass-2026").unwrap();
+        assert_eq!(mk2.as_bytes(), key.as_bytes());
+        let unwrapped = wrapped2.unwrap("new-pass-2026").unwrap();
+        assert_eq!(unwrapped.as_bytes(), key.as_bytes());
     }
 }

@@ -111,13 +111,15 @@ impl IndexStore {
     fn list_all_files(&self) -> Result<Vec<FileRecord>> {
         let mut stmt = self.conn().prepare(
             "SELECT id, folder_id, name, size, sha256, mime_type, encrypted, encryption_nonce_hex,
-                    created_at, updated_at, deleted_at
+                    created_at, updated_at, deleted_at, pinned_offline, compressed
              FROM files ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let created: String = r.get(8)?;
             let updated: String = r.get(9)?;
             let deleted: Option<String> = r.get(10)?;
+            let pinned_offline: i32 = r.get(11).unwrap_or(0);
+            let compressed: i32 = r.get(12).unwrap_or(0);
             Ok(FileRecord {
                 id: r.get(0)?,
                 folder_id: r.get(1)?,
@@ -127,6 +129,8 @@ impl IndexStore {
                 mime_type: r.get(5)?,
                 encrypted: r.get::<_, i32>(6)? != 0,
                 encryption_nonce_hex: r.get(7)?,
+                pinned_offline: pinned_offline != 0,
+                compressed: compressed != 0,
                 created_at: DateTime::parse_from_rfc3339(&created)
                     .map(|d| d.with_timezone(&Utc))
                     .unwrap_or_else(|_| Utc::now()),
@@ -230,8 +234,9 @@ impl IndexStore {
         tx.execute(
             "INSERT INTO files (
                 id, folder_id, name, size, sha256, mime_type, encrypted,
-                encryption_nonce_hex, created_at, updated_at, deleted_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                encryption_nonce_hex, created_at, updated_at, deleted_at,
+                pinned_offline, compressed
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
              ON CONFLICT(id) DO UPDATE SET
                folder_id = excluded.folder_id,
                name = excluded.name,
@@ -241,7 +246,8 @@ impl IndexStore {
                encrypted = excluded.encrypted,
                encryption_nonce_hex = excluded.encryption_nonce_hex,
                updated_at = excluded.updated_at,
-               deleted_at = excluded.deleted_at",
+               deleted_at = excluded.deleted_at,
+               compressed = excluded.compressed",
             params![
                 remote.id,
                 remote.folder_id,
@@ -254,6 +260,8 @@ impl IndexStore {
                 remote.created_at.to_rfc3339(),
                 remote.updated_at.to_rfc3339(),
                 remote.deleted_at.map(|d| d.to_rfc3339()),
+                remote.pinned_offline as i32,
+                remote.compressed as i32,
             ],
         )?;
         tx.execute("DELETE FROM files_fts WHERE file_id = ?1", params![remote.id])?;

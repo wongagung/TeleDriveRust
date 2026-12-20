@@ -95,6 +95,10 @@ pub struct AppConfig {
     /// Legacy field kept only for one-time migration into Windows Credential Manager.
     #[serde(default, skip_serializing)]
     pub bot_pool_tokens: Vec<String>,
+    /// Automatically compress text/document files with Zstd before encrypting & uploading
+    pub smart_compression: bool,
+    /// Register "Upload to Tele2Drive" in Windows Explorer right-click menu
+    pub explorer_context_menu: bool,
 }
 
 impl Default for AppConfig {
@@ -117,6 +121,8 @@ impl Default for AppConfig {
             accounts: vec![AccountProfile::default_primary()],
             active_account_id: "default".to_string(),
             bot_pool_tokens: Vec::new(),
+            smart_compression: true,
+            explorer_context_menu: false,
         }
     }
 }

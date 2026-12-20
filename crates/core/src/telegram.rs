@@ -7,7 +7,7 @@ use crate::crypto::{
     is_encrypted_blob,
 };
 use crate::error::{CoreError, Result};
-use crate::index::FilePartRecord;
+use crate::index::{FilePartRecord, UploadCheckpoint};
 use crate::sync::{DriveSnapshot, SNAPSHOT_MARKER};
 use crate::transfer::{
     MTPROTO_CHUNK_SIZE, TransferQueue, TransferStatus, parse_flood_wait_seconds, plan_file_parts,
@@ -228,6 +228,7 @@ mod live {
         qr_2fa_password: Option<(tl::types::account::Password, Option<i32>)>,
         storage_chat: Option<PackedChat>,
         dialog_cache: HashMap<i64, PackedChat>,
+        bot_pool: Vec<Client>,
     }
 
     impl TelegramClient {
@@ -254,7 +255,17 @@ mod live {
                 qr_2fa_password: None,
                 storage_chat: None,
                 dialog_cache: HashMap::new(),
+                bot_pool: Vec::new(),
             })
+        }
+
+        /// Attach connected Bot Pool clients to accelerate parallel multi-part transfers.
+        pub fn set_bot_pool(&mut self, bots: Vec<Client>) {
+            self.bot_pool = bots;
+        }
+
+        pub fn bot_pool_len(&self) -> usize {
+            self.bot_pool.len()
         }
 
         /// Request or poll a QR login token (`tg://login?token=...`).
@@ -584,7 +595,39 @@ mod live {
             queue: &TransferQueue,
             task_id: &str,
         ) -> Result<UploadedFileResult> {
-            let _ = self.ensure_storage_channel(channel_title).await?;
+            self.upload_local_file_resumable(
+                channel_title,
+                local_path,
+                virtual_name,
+                master_key,
+                queue,
+                task_id,
+                &[],
+                |_| {},
+                3,
+            )
+            .await
+        }
+
+        /// Upload a local file with **true resumable checkpoints** and **parallel multi-part / bot-pool**
+        /// acceleration when the file spans multiple parts.
+        #[allow(clippy::too_many_arguments)]
+        pub async fn upload_local_file_resumable<F>(
+            &mut self,
+            channel_title: &str,
+            local_path: &Path,
+            virtual_name: &str,
+            master_key: Option<&MasterKey>,
+            queue: &TransferQueue,
+            task_id: &str,
+            existing_checkpoints: &[UploadCheckpoint],
+            on_part_done: F,
+            parallel_workers: usize,
+        ) -> Result<UploadedFileResult>
+        where
+            F: Fn(UploadCheckpoint) + Send + Sync + 'static,
+        {
+            let active_chat = self.ensure_storage_channel(channel_title).await?;
             let meta = tokio::fs::metadata(local_path).await?;
             let total_size = meta.len();
             let part_slices = plan_file_parts(total_size);
@@ -596,13 +639,263 @@ mod live {
                 (false, None, None)
             };
 
+            // Map reusable checkpoints (unencrypted multi-part uploads can safely reuse prior parts)
+            let cp_map: HashMap<u32, UploadCheckpoint> = if !encrypted {
+                existing_checkpoints
+                    .iter()
+                    .map(|c| (c.part_index, c.clone()))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+
+            let start = Instant::now();
+            let on_part_done = std::sync::Arc::new(on_part_done);
+
+            // Fast parallel path when a large file spans multiple parts and parallel_workers > 1
+            if part_slices.len() > 1 && parallel_workers > 1 {
+                let concurrency = parallel_workers.clamp(2, 4);
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
+                let bytes_sent_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                type UploadedPartTuple = (u32, u64, u64, i64, i32);
+                let mut join_set: tokio::task::JoinSet<Result<UploadedPartTuple>> =
+                    tokio::task::JoinSet::new();
+
+                // Compute whole-file SHA-256 in parallel with part uploads
+                let hash_path = local_path.to_path_buf();
+                let hash_handle = tokio::task::spawn_blocking(move || -> Result<String> {
+                    let mut f = std::fs::File::open(&hash_path)?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = vec![0u8; 256 * 1024];
+                    loop {
+                        let n = std::io::Read::read(&mut f, &mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        hasher.update(&buf[..n]);
+                    }
+                    Ok(hex::encode(hasher.finalize()))
+                });
+
+                for slice in part_slices {
+                    // Resume hit: skip already-uploaded part!
+                    if let Some(cp) = cp_map.get(&slice.part_index)
+                        && cp.offset == slice.offset
+                        && cp.size == slice.size
+                    {
+                        let sent = bytes_sent_atomic
+                            .fetch_add(slice.size, std::sync::atomic::Ordering::Relaxed)
+                            + slice.size;
+                        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                        queue.update_progress(task_id, sent, (sent as f64 / elapsed) as u64);
+                        let res = (
+                            cp.part_index,
+                            cp.offset,
+                            cp.size,
+                            cp.telegram_channel_id,
+                            cp.telegram_message_id,
+                        );
+                        join_set.spawn(async move { Ok(res) });
+                        continue;
+                    }
+
+                    let permit = sem
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| CoreError::Telegram(format!("semaphore error: {e}")))?;
+
+                    // Round-robin across Bot Pool + main user client (with automatic fallback to user client)
+                    let user_client = self.client.clone();
+                    let worker_client = if !self.bot_pool.is_empty()
+                        && !(slice.part_index as usize).is_multiple_of(self.bot_pool.len() + 1)
+                    {
+                        let bot_idx = (slice.part_index as usize) % self.bot_pool.len();
+                        self.bot_pool[bot_idx].clone()
+                    } else {
+                        user_client.clone()
+                    };
+
+                    let path_clone = local_path.to_path_buf();
+                    let vname = virtual_name.to_string();
+                    let mk = master_key.cloned();
+                    let q = queue.clone();
+                    let tid = task_id.to_string();
+                    let sent_counter = bytes_sent_atomic.clone();
+                    let cb = on_part_done.clone();
+
+                    join_set.spawn(async move {
+                        let _permit = permit;
+                        q.wait_if_paused(&tid).await;
+
+                        let upload_name = if encrypted {
+                            format!("{}.t2d.part{}", uuid::Uuid::new_v4(), slice.part_index)
+                        } else {
+                            format!("{vname}.part{}", slice.part_index)
+                        };
+
+                        let caption = format!(
+                            "t2d:{}:part{}:{}",
+                            if encrypted { "enc" } else { "raw" },
+                            slice.part_index,
+                            slice.size
+                        );
+
+                        // Try assigned worker_client first; if it's a bot that fails, fall back to user_client
+                        let mut active_client = worker_client;
+                        let mut attempts = 0u8;
+                        let msg = loop {
+                            let mut file = File::open(&path_clone).await?;
+                            file.seek(SeekFrom::Start(slice.offset)).await?;
+                            let mut reader = CryptoSliceReader::new(
+                                file,
+                                slice.offset,
+                                slice.size,
+                                mk.clone(),
+                                file_nonce,
+                                None,
+                            );
+                            match active_client
+                                .upload_stream(&mut reader, slice.size as usize, upload_name.clone())
+                                .await
+                            {
+                                Ok(uploaded) => {
+                                    match active_client
+                                        .send_message(
+                                            active_chat,
+                                            InputMessage::text(caption.clone()).file(uploaded),
+                                        )
+                                        .await
+                                    {
+                                        Ok(m) => break m,
+                                        Err(e) => {
+                                            let err_str = e.to_string();
+                                            attempts += 1;
+                                            // Bot might not be an admin in the channel -> fall back to user client
+                                            active_client = user_client.clone();
+                                            if attempts <= 5 {
+                                                let wait_s = parse_flood_wait_seconds(&err_str)
+                                                    .map(|w| w + 1)
+                                                    .unwrap_or_else(|| (1u64 << attempts.min(4)).min(30));
+                                                tokio::time::sleep(std::time::Duration::from_secs(wait_s)).await;
+                                                continue;
+                                            }
+                                            return Err(CoreError::Telegram(format!(
+                                                "parallel send_message failed: {err_str}"
+                                            )));
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    let err_str = e.to_string();
+                                    attempts += 1;
+                                    active_client = user_client.clone();
+                                    if attempts <= 5 {
+                                        let wait_s = parse_flood_wait_seconds(&err_str)
+                                            .map(|w| w + 1)
+                                            .unwrap_or_else(|| (1u64 << attempts.min(4)).min(30));
+                                        tokio::time::sleep(std::time::Duration::from_secs(wait_s)).await;
+                                        continue;
+                                    }
+                                    return Err(CoreError::Telegram(format!(
+                                        "parallel upload_stream failed: {err_str}"
+                                    )));
+                                }
+                            }
+                        };
+
+                        cb(UploadCheckpoint {
+                            part_index: slice.part_index,
+                            offset: slice.offset,
+                            size: slice.size,
+                            telegram_channel_id: active_chat.id,
+                            telegram_message_id: msg.id(),
+                        });
+
+                        let sent = sent_counter
+                            .fetch_add(slice.size, std::sync::atomic::Ordering::Relaxed)
+                            + slice.size;
+                        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                        q.update_progress(&tid, sent, (sent as f64 / elapsed) as u64);
+                        if let Some(delay) = q.throttle_delay(slice.size as usize) {
+                            tokio::time::sleep(delay).await;
+                        }
+
+                        Ok((
+                            slice.part_index,
+                            slice.offset,
+                            slice.size,
+                            active_chat.id,
+                            msg.id(),
+                        ))
+                    });
+                }
+
+                let mut uploaded_parts = Vec::new();
+                while let Some(joined) = join_set.join_next().await {
+                    let part = joined
+                        .map_err(|e| CoreError::Telegram(format!("upload task join error: {e}")))??;
+                    uploaded_parts.push(part);
+                }
+                uploaded_parts.sort_by_key(|p| p.0);
+
+                let sha256 = hash_handle
+                    .await
+                    .map_err(|e| CoreError::Telegram(format!("hash task failed: {e}")))??;
+
+                queue.set_status(task_id, TransferStatus::Completed);
+                return Ok(UploadedFileResult {
+                    size: total_size,
+                    sha256,
+                    encrypted,
+                    encryption_nonce_hex: nonce_hex,
+                    parts: uploaded_parts,
+                });
+            }
+
+            // Standard single-part / sequential streaming path (with resume + auto-reconnect)
             let mut hasher = Some(Sha256::new());
             let mut uploaded_parts = Vec::with_capacity(part_slices.len());
             let mut bytes_sent = 0u64;
-            let start = Instant::now();
 
             for slice in part_slices {
                 queue.wait_if_paused(task_id).await;
+
+                if let Some(cp) = cp_map.get(&slice.part_index)
+                    && cp.offset == slice.offset
+                    && cp.size == slice.size
+                {
+                    // Hash skipped slice so whole-file SHA-256 stays accurate
+                    let mut hf = File::open(local_path).await?;
+                    hf.seek(SeekFrom::Start(slice.offset)).await?;
+                    let mut rem = slice.size;
+                    let mut tmp = vec![0u8; 64 * 1024];
+                    while rem > 0 {
+                        let n = tokio::io::AsyncReadExt::read(
+                            &mut hf,
+                            &mut tmp[..(rem as usize).min(65536)],
+                        )
+                        .await?;
+                        if n == 0 {
+                            break;
+                        }
+                        if let Some(h) = hasher.as_mut() {
+                            h.update(&tmp[..n]);
+                        }
+                        rem -= n as u64;
+                    }
+                    uploaded_parts.push((
+                        cp.part_index,
+                        cp.offset,
+                        cp.size,
+                        cp.telegram_channel_id,
+                        cp.telegram_message_id,
+                    ));
+                    bytes_sent += slice.size;
+                    let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                    queue.update_progress(task_id, bytes_sent, (bytes_sent as f64 / elapsed) as u64);
+                    continue;
+                }
 
                 let upload_name = if encrypted {
                     format!("{}.t2d.part{}", uuid::Uuid::new_v4(), slice.part_index)
@@ -735,6 +1028,13 @@ mod live {
                     active_chat.id,
                     msg.id(),
                 ));
+                on_part_done(UploadCheckpoint {
+                    part_index: slice.part_index,
+                    offset: slice.offset,
+                    size: slice.size,
+                    telegram_channel_id: active_chat.id,
+                    telegram_message_id: msg.id(),
+                });
 
                 bytes_sent += slice.size;
                 let elapsed = start.elapsed().as_secs_f64().max(0.001);
@@ -773,9 +1073,162 @@ mod live {
             task_id: &str,
         ) -> Result<u64> {
             let nonce = decode_optional_nonce(nonce_hex)?;
+            let start = Instant::now();
+
+            // Parallel multi-part download path when file has >1 part
+            if parts.len() > 1 {
+                let total_len: u64 = parts
+                    .iter()
+                    .map(|p| p.offset.saturating_add(p.size))
+                    .max()
+                    .unwrap_or(0);
+                // Pre-create destination file so parallel workers can write disjoint byte ranges safely
+                {
+                    let f = File::create(dest_path).await?;
+                    f.set_len(total_len).await?;
+                }
+
+                // Resolve chats up front on the user client
+                let mut resolved_parts = Vec::with_capacity(parts.len());
+                for p in parts {
+                    let chat = self
+                        .resolve_chat_for_part(p.telegram_channel_id, channel_title)
+                        .await?;
+                    resolved_parts.push((p.clone(), chat));
+                }
+
+                let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+                let written_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+                let mut join_set: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
+
+                for (idx, (part, chat)) in resolved_parts.into_iter().enumerate() {
+                    let permit = sem
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .map_err(|e| CoreError::Telegram(format!("semaphore error: {e}")))?;
+
+                    let user_client = self.client.clone();
+                    let worker_client = if !self.bot_pool.is_empty()
+                        && !idx.is_multiple_of(self.bot_pool.len() + 1)
+                    {
+                        self.bot_pool[idx % self.bot_pool.len()].clone()
+                    } else {
+                        user_client.clone()
+                    };
+
+                    let dest = dest_path.to_path_buf();
+                    let mk = master_key.cloned();
+                    let q = queue.clone();
+                    let tid = task_id.to_string();
+                    let counter = written_atomic.clone();
+
+                    join_set.spawn(async move {
+                        let _permit = permit;
+                        let mut active_client = worker_client;
+                        let mut attempts = 0u8;
+                        loop {
+                            let msgs = match active_client
+                                .get_messages_by_id(chat, &[part.telegram_message_id])
+                                .await
+                            {
+                                Ok(m) => m,
+                                Err(e) => {
+                                    attempts += 1;
+                                    active_client = user_client.clone();
+                                    if attempts <= 4 {
+                                        tokio::time::sleep(std::time::Duration::from_secs(
+                                            1u64 << attempts.min(4),
+                                        ))
+                                        .await;
+                                        continue;
+                                    }
+                                    return Err(CoreError::Telegram(format!(
+                                        "parallel get_messages_by_id failed: {e}"
+                                    )));
+                                }
+                            };
+                            let msg = msgs.into_iter().flatten().next().ok_or_else(|| {
+                                CoreError::NotFound(format!(
+                                    "telegram message {}",
+                                    part.telegram_message_id
+                                ))
+                            })?;
+                            let media = msg.media().ok_or_else(|| {
+                                CoreError::NotFound("message has no media".into())
+                            })?;
+
+                            let mut out = tokio::fs::OpenOptions::new()
+                                .write(true)
+                                .open(&dest)
+                                .await?;
+                            out.seek(SeekFrom::Start(part.offset)).await?;
+
+                            let mut stream = active_client
+                                .iter_download(&Downloadable::Media(media))
+                                .chunk_size(MTPROTO_CHUNK_SIZE as i32);
+                            let mut part_offset = part.offset;
+                            let mut retry = false;
+
+                            loop {
+                                match stream.next().await {
+                                    Ok(Some(mut chunk)) => {
+                                        q.wait_if_paused(&tid).await;
+                                        if let (Some(k), Some(n)) = (mk.as_ref(), nonce.as_ref()) {
+                                            apply_ctr_at_offset(k, n, part_offset, &mut chunk)?;
+                                        }
+                                        out.write_all(&chunk).await?;
+                                        part_offset += chunk.len() as u64;
+                                        let tot = counter.fetch_add(
+                                            chunk.len() as u64,
+                                            std::sync::atomic::Ordering::Relaxed,
+                                        ) + chunk.len() as u64;
+                                        let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                                        q.update_progress(&tid, tot, (tot as f64 / elapsed) as u64);
+                                        if let Some(delay) = q.throttle_delay(chunk.len()) {
+                                            tokio::time::sleep(delay).await;
+                                        }
+                                    }
+                                    Ok(None) => break,
+                                    Err(e) => {
+                                        attempts += 1;
+                                        active_client = user_client.clone();
+                                        if attempts <= 4 {
+                                            let err_str = e.to_string();
+                                            let wait_s = parse_flood_wait_seconds(&err_str)
+                                                .map(|w| w + 1)
+                                                .unwrap_or_else(|| 1u64 << attempts.min(4));
+                                            tokio::time::sleep(std::time::Duration::from_secs(
+                                                wait_s,
+                                            ))
+                                            .await;
+                                            retry = true;
+                                            break;
+                                        }
+                                        return Err(CoreError::Telegram(format!(
+                                            "parallel download chunk failed: {e}"
+                                        )));
+                                    }
+                                }
+                            }
+                            out.flush().await?;
+                            if !retry {
+                                break;
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+
+                while let Some(res) = join_set.join_next().await {
+                    res.map_err(|e| CoreError::Telegram(format!("download join error: {e}")))??;
+                }
+                queue.set_status(task_id, TransferStatus::Completed);
+                return Ok(total_len);
+            }
+
             let mut out = File::create(dest_path).await?;
             let mut total_written = 0u64;
-            let start = Instant::now();
 
             for part in parts {
                 let mut part_attempts = 0u8;

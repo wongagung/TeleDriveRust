@@ -1,5 +1,5 @@
 #define MyAppName "Tele2Drive-rs"
-#define MyAppVersion "0.5.0"
+#define MyAppVersion "0.6.0"
 #define MyAppPublisher "Rama Satria Wibawa"
 #define MyAppExeName "Tele2Drive-rs.exe"
 

@@ -31,9 +31,22 @@ pub struct FileRecord {
     pub mime_type: Option<String>,
     pub encrypted: bool,
     pub encryption_nonce_hex: Option<String>,
+    #[serde(default)]
+    pub pinned_offline: bool,
+    #[serde(default)]
+    pub compressed: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub deleted_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadCheckpoint {
+    pub part_index: u32,
+    pub offset: u64,
+    pub size: u64,
+    pub telegram_channel_id: i64,
+    pub telegram_message_id: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,6 +194,19 @@ impl IndexStore {
             CREATE INDEX IF NOT EXISTS idx_file_versions_file_id
                 ON file_versions(file_id, version_num DESC);
 
+            CREATE TABLE IF NOT EXISTS upload_checkpoints (
+                file_path TEXT NOT NULL,
+                folder_id TEXT NOT NULL,
+                total_size INTEGER NOT NULL,
+                part_index INTEGER NOT NULL,
+                offset INTEGER NOT NULL,
+                size INTEGER NOT NULL,
+                telegram_channel_id INTEGER NOT NULL,
+                telegram_message_id INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (file_path, folder_id, part_index)
+            );
+
             CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
                 file_id UNINDEXED,
                 name,
@@ -188,6 +214,16 @@ impl IndexStore {
             );
             "#,
         )?;
+
+        // Idempotent schema migrations for existing databases
+        let _ = self.conn.execute(
+            "ALTER TABLE files ADD COLUMN pinned_offline INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE files ADD COLUMN compressed INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         // Ensure root folder exists
         let now = Utc::now().to_rfc3339();
@@ -246,7 +282,7 @@ impl IndexStore {
         self.conn
             .query_row(
                 "SELECT id, folder_id, name, size, sha256, mime_type, encrypted, encryption_nonce_hex,
-                        created_at, updated_at, deleted_at
+                        created_at, updated_at, deleted_at, pinned_offline, compressed
                  FROM files WHERE id = ?1",
                 params![id],
                 row_to_file,
@@ -272,7 +308,7 @@ impl IndexStore {
         self.conn
             .query_row(
                 "SELECT id, folder_id, name, size, sha256, mime_type, encrypted, encryption_nonce_hex,
-                        created_at, updated_at, deleted_at
+                        created_at, updated_at, deleted_at, pinned_offline, compressed
                  FROM files
                  WHERE folder_id = ?1 AND name = ?2 COLLATE NOCASE AND deleted_at IS NULL",
                 params![folder_id, name],
@@ -329,7 +365,7 @@ impl IndexStore {
         {
             let mut stmt = self.conn.prepare(
                 "SELECT id, folder_id, name, size, sha256, mime_type, encrypted, encryption_nonce_hex,
-                        created_at, updated_at, deleted_at
+                        created_at, updated_at, deleted_at, pinned_offline, compressed
                  FROM files
                  WHERE folder_id = ?1 AND deleted_at IS NULL
                  ORDER BY name COLLATE NOCASE ASC",
@@ -494,7 +530,7 @@ impl IndexStore {
         self.conn
             .query_row(
                 "SELECT id, folder_id, name, size, sha256, mime_type, encrypted, encryption_nonce_hex,
-                        created_at, updated_at, deleted_at
+                        created_at, updated_at, deleted_at, pinned_offline, compressed
                  FROM files
                  WHERE sha256 = ?1 AND deleted_at IS NULL
                  LIMIT 1",
@@ -609,7 +645,7 @@ impl IndexStore {
     pub fn list_trashed_files(&self) -> Result<Vec<FileRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, folder_id, name, size, sha256, mime_type, encrypted, encryption_nonce_hex,
-                    created_at, updated_at, deleted_at
+                    created_at, updated_at, deleted_at, pinned_offline, compressed
              FROM files
              WHERE deleted_at IS NOT NULL
              ORDER BY deleted_at DESC",
@@ -734,7 +770,8 @@ impl IndexStore {
         let fts_query = format!("\"{}\"*", trimmed.replace('"', "\"\""));
         let mut stmt = self.conn.prepare(
             "SELECT f.id, f.folder_id, f.name, f.size, f.sha256, f.mime_type, f.encrypted,
-                    f.encryption_nonce_hex, f.created_at, f.updated_at, f.deleted_at
+                    f.encryption_nonce_hex, f.created_at, f.updated_at, f.deleted_at,
+                    f.pinned_offline, f.compressed
              FROM files_fts fts
              JOIN files f ON f.id = fts.file_id
              WHERE files_fts MATCH ?1 AND f.deleted_at IS NULL
@@ -820,6 +857,119 @@ impl IndexStore {
         )?;
         Ok(())
     }
+
+    /// Pin or unpin a file so it is protected from LRU cache eviction ("Always Available Offline").
+    pub fn set_file_pinned(&self, file_id: &str, pinned: bool) -> Result<()> {
+        let affected = self.conn.execute(
+            "UPDATE files SET pinned_offline = ?1 WHERE id = ?2",
+            params![pinned as i32, file_id],
+        )?;
+        if affected == 0 {
+            return Err(CoreError::NotFound(file_id.to_string()));
+        }
+        Ok(())
+    }
+
+    /// Mark whether a file's stored Telegram payload is Zstd-compressed.
+    pub fn set_file_compressed(&self, file_id: &str, compressed: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE files SET compressed = ?1 WHERE id = ?2",
+            params![compressed as i32, file_id],
+        )?;
+        Ok(())
+    }
+
+    /// Return the set of all file IDs pinned for offline availability.
+    pub fn list_pinned_file_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM files WHERE pinned_offline != 0 AND deleted_at IS NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for r in rows {
+            out.insert(r?);
+        }
+        Ok(out)
+    }
+
+    /// Save a completed multi-part upload checkpoint so interrupted uploads can resume.
+    #[allow(clippy::too_many_arguments)]
+    pub fn save_upload_checkpoint(
+        &self,
+        file_path: &str,
+        folder_id: &str,
+        total_size: u64,
+        part_index: u32,
+        offset: u64,
+        size: u64,
+        telegram_channel_id: i64,
+        telegram_message_id: i32,
+    ) -> Result<()> {
+        let ts = Utc::now().to_rfc3339();
+        self.conn.execute(
+            "INSERT INTO upload_checkpoints (
+                file_path, folder_id, total_size, part_index, offset, size,
+                telegram_channel_id, telegram_message_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(file_path, folder_id, part_index) DO UPDATE SET
+               total_size = excluded.total_size,
+               offset = excluded.offset,
+               size = excluded.size,
+               telegram_channel_id = excluded.telegram_channel_id,
+               telegram_message_id = excluded.telegram_message_id,
+               created_at = excluded.created_at",
+            params![
+                file_path,
+                folder_id,
+                total_size as i64,
+                part_index as i64,
+                offset as i64,
+                size as i64,
+                telegram_channel_id,
+                telegram_message_id,
+                ts,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load previously completed part checkpoints for an interrupted upload of matching size.
+    pub fn load_upload_checkpoints(
+        &self,
+        file_path: &str,
+        folder_id: &str,
+        total_size: u64,
+    ) -> Result<Vec<UploadCheckpoint>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT part_index, offset, size, telegram_channel_id, telegram_message_id
+             FROM upload_checkpoints
+             WHERE file_path = ?1 AND folder_id = ?2 AND total_size = ?3
+             ORDER BY part_index ASC",
+        )?;
+        let rows = stmt.query_map(params![file_path, folder_id, total_size as i64], |r| {
+            Ok(UploadCheckpoint {
+                part_index: r.get::<_, i64>(0)? as u32,
+                offset: r.get::<_, i64>(1)? as u64,
+                size: r.get::<_, i64>(2)? as u64,
+                telegram_channel_id: r.get(3)?,
+                telegram_message_id: r.get(4)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Clear all checkpoints for a file once the upload commits or is abandoned.
+    pub fn clear_upload_checkpoints(&self, file_path: &str, folder_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM upload_checkpoints WHERE file_path = ?1 AND folder_id = ?2",
+            params![file_path, folder_id],
+        )?;
+        Ok(())
+    }
 }
 
 pub fn split_virtual_path(path: &str) -> Vec<&str> {
@@ -867,6 +1017,8 @@ fn row_to_file(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
     let created: String = r.get(8)?;
     let updated: String = r.get(9)?;
     let deleted: Option<String> = r.get(10)?;
+    let pinned_offline: i32 = r.get(11).unwrap_or(0);
+    let compressed: i32 = r.get(12).unwrap_or(0);
     Ok(FileRecord {
         id: r.get(0)?,
         folder_id: r.get(1)?,
@@ -876,6 +1028,8 @@ fn row_to_file(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileRecord> {
         mime_type: r.get(5)?,
         encrypted: r.get::<_, i32>(6)? != 0,
         encryption_nonce_hex: r.get(7)?,
+        pinned_offline: pinned_offline != 0,
+        compressed: compressed != 0,
         created_at: parse_dt(created)?,
         updated_at: parse_dt(updated)?,
         deleted_at: deleted.map(parse_dt).transpose()?,

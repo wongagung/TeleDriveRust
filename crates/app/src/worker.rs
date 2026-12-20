@@ -7,7 +7,8 @@ use tele2drive_core::telegram::TelegramClient;
 use tele2drive_core::{
     AuthState, DialogSummary, IndexStore, MergeReport, QrLoginStatus, TelegramCredentials,
     TransferDirection, TransferQueue, TransferStatus, UpdateInfo, check_github_update,
-    enforce_cache_limit, normalize_phone_number,
+    compress_file_zstd, decompress_file_zstd, enforce_cache_limit, generate_thumbnail,
+    is_thumbnail_image, normalize_phone_number, should_compress, thumbnail_path,
 };
 use tokio::sync::mpsc;
 
@@ -39,6 +40,19 @@ pub enum WorkerCommand {
         override_name: Option<String>,
         channel_title: String,
         master_key: Option<MasterKey>,
+        smart_compression: bool,
+        parallel_workers: usize,
+        cache_dir: PathBuf,
+    },
+    PinFileOffline {
+        file_id: String,
+        cache_dir: PathBuf,
+        channel_title: String,
+        master_key: Option<MasterKey>,
+    },
+    SetMasterKey {
+        master_key: Option<MasterKey>,
+        encryption_enabled: bool,
     },
     DownloadFile {
         file_id: String,
@@ -153,7 +167,9 @@ impl BackgroundWorker {
 
             rt.block_on(async move {
                 let mut client: Option<TelegramClient> = None;
-                let mut _bot_pool = Vec::new();
+                let mut saved_bot_pool = Vec::new();
+                let mut active_master_key: Option<MasterKey> = None;
+                let mut encryption_enabled_flag = false;
                 let mut qr_polling = false;
                 let mut qr_tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 qr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -170,19 +186,30 @@ impl BackgroundWorker {
                     tokio::select! {
                         _ = sync_tick.tick() => {
                             if let Some(dir) = &maint_cache_dir {
-                                let _ = enforce_cache_limit(dir, maint_cache_limit_mb);
+                                let pinned = store
+                                    .lock()
+                                    .ok()
+                                    .and_then(|s| s.list_pinned_file_ids().ok())
+                                    .unwrap_or_default();
+                                let _ = enforce_cache_limit(dir, maint_cache_limit_mb, &pinned);
                             }
                             if let Some(c) = client.as_mut()
                                 && matches!(c.auth_state().await, Ok(AuthState::Connected { .. }))
                             {
-                                if let Ok(Some(remote)) = c.pull_sync_snapshot(&maint_channel, None).await
-                                    && let Ok(s) = store.lock()
-                                {
-                                    let _ = s.merge_snapshot(&remote);
-                                }
-                                let snap = store.lock().ok().and_then(|s| s.export_snapshot().ok());
-                                if let Some(snap) = snap {
-                                    let _ = c.push_sync_snapshot(&maint_channel, &snap, None).await;
+                                // Never push unencrypted snapshots if user enabled AES-256 and hasn't unlocked yet
+                                if !encryption_enabled_flag || active_master_key.is_some() {
+                                    if let Ok(Some(remote)) =
+                                        c.pull_sync_snapshot(&maint_channel, active_master_key.as_ref()).await
+                                        && let Ok(s) = store.lock()
+                                    {
+                                        let _ = s.merge_snapshot(&remote);
+                                    }
+                                    let snap = store.lock().ok().and_then(|s| s.export_snapshot().ok());
+                                    if let Some(snap) = snap {
+                                        let _ = c
+                                            .push_sync_snapshot(&maint_channel, &snap, active_master_key.as_ref())
+                                            .await;
+                                    }
                                 }
                             }
                         }
@@ -230,9 +257,12 @@ impl BackgroundWorker {
                         WorkerCommand::Connect { api_id, api_hash } => {
                             let creds = TelegramCredentials { api_id, api_hash };
                             match TelegramClient::connect(&session_path, creds).await {
-                                Ok(c) => match c.auth_state().await {
+                                Ok(mut c) => match c.auth_state().await {
                                     Ok(state) => {
                                         let connected = matches!(state, AuthState::Connected { .. });
+                                        if !saved_bot_pool.is_empty() {
+                                            c.set_bot_pool(saved_bot_pool.clone());
+                                        }
                                         client = Some(c);
                                         let _ = evt_tx.send(WorkerEvent::AuthUpdated(state));
                                         if connected {
@@ -377,12 +407,23 @@ impl BackgroundWorker {
                             }
                         }
 
+                        WorkerCommand::SetMasterKey {
+                            master_key,
+                            encryption_enabled,
+                        } => {
+                            active_master_key = master_key;
+                            encryption_enabled_flag = encryption_enabled;
+                        }
+
                         WorkerCommand::UploadFile {
                             folder_id,
                             local_path,
                             override_name,
                             channel_title,
                             master_key,
+                            smart_compression,
+                            parallel_workers,
+                            cache_dir,
                         } => {
                             let Some(c) = client.as_mut() else {
                                 let _ = evt_tx.send(WorkerEvent::StatusErr(
@@ -433,7 +474,7 @@ impl BackgroundWorker {
                                     })
                                     .collect();
                                 let res = store.lock().ok().map(|s| {
-                                    s.upsert_file(
+                                    let rec = s.upsert_file(
                                         &folder_id,
                                         &file_name,
                                         existing.size,
@@ -442,10 +483,17 @@ impl BackgroundWorker {
                                         existing.encrypted,
                                         existing.encryption_nonce_hex.as_deref(),
                                         &tuples,
-                                    )
+                                    )?;
+                                    if existing.compressed {
+                                        let _ = s.set_file_compressed(&rec.id, true);
+                                    }
+                                    Ok::<_, tele2drive_core::CoreError>(rec)
                                 });
                                 match res {
-                                    Some(Ok(_)) => {
+                                    Some(Ok(rec)) => {
+                                        if is_thumbnail_image(&file_name) {
+                                            let _ = generate_thumbnail(&local_path, &cache_dir, &rec.id);
+                                        }
                                         let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
                                             "Deduplicated '{file_name}' instantly (0 bytes uploaded)."
                                         )));
@@ -458,42 +506,126 @@ impl BackgroundWorker {
                                 continue;
                             }
 
+                            // Optional Smart Zstd Compression before encryption & upload
+                            let mut temp_zst_path: Option<PathBuf> = None;
+                            let mut is_compressed = false;
+                            let upload_source_path = if smart_compression
+                                && should_compress(&file_name, file_size)
+                            {
+                                let zst_tmp = cache_dir
+                                    .join("tmp")
+                                    .join(format!("{}.zst", uuid::Uuid::new_v4()));
+                                let src_clone = local_path.clone();
+                                let dst_clone = zst_tmp.clone();
+                                if let Ok(Ok(zst_size)) = tokio::task::spawn_blocking(move || {
+                                    compress_file_zstd(&src_clone, &dst_clone)
+                                })
+                                .await
+                                    && zst_size < file_size
+                                {
+                                    is_compressed = true;
+                                    temp_zst_path = Some(zst_tmp.clone());
+                                    zst_tmp
+                                } else {
+                                    let _ = tokio::fs::remove_file(&zst_tmp).await;
+                                    local_path.clone()
+                                }
+                            } else {
+                                local_path.clone()
+                            };
+
+                            let upload_size = tokio::fs::metadata(&upload_source_path)
+                                .await
+                                .map(|m| m.len())
+                                .unwrap_or(file_size);
+
+                            let cp_key_path = local_path.to_string_lossy().to_string();
+                            let existing_cps = store
+                                .lock()
+                                .ok()
+                                .and_then(|s| {
+                                    s.load_upload_checkpoints(&cp_key_path, &folder_id, upload_size)
+                                        .ok()
+                                })
+                                .unwrap_or_default();
+
                             let task_id = transfers.enqueue(
                                 &file_name,
                                 &file_name,
                                 TransferDirection::Upload,
-                                file_size,
+                                upload_size,
                             );
 
+                            let cp_store = store.clone();
+                            let cp_path_cb = cp_key_path.clone();
+                            let cp_folder_cb = folder_id.clone();
+
                             match c
-                                .upload_local_file(
+                                .upload_local_file_resumable(
                                     &channel_title,
-                                    &local_path,
+                                    &upload_source_path,
                                     &file_name,
                                     master_key.as_ref(),
                                     &transfers,
                                     &task_id,
+                                    &existing_cps,
+                                    move |cp| {
+                                        if let Ok(s) = cp_store.lock() {
+                                            let _ = s.save_upload_checkpoint(
+                                                &cp_path_cb,
+                                                &cp_folder_cb,
+                                                upload_size,
+                                                cp.part_index,
+                                                cp.offset,
+                                                cp.size,
+                                                cp.telegram_channel_id,
+                                                cp.telegram_message_id,
+                                            );
+                                        }
+                                    },
+                                    parallel_workers,
                                 )
                                 .await
                             {
                                 Ok(uploaded) => {
                                     let db_res = store.lock().ok().map(|s| {
-                                        s.upsert_file(
+                                        let rec = s.upsert_file(
                                             &folder_id,
                                             &file_name,
-                                            uploaded.size,
+                                            file_size,
                                             Some(&uploaded.sha256),
                                             None,
                                             uploaded.encrypted,
                                             uploaded.encryption_nonce_hex.as_deref(),
                                             &uploaded.parts,
-                                        )
+                                        )?;
+                                        if is_compressed {
+                                            let _ = s.set_file_compressed(&rec.id, true);
+                                        }
+                                        let _ = s.clear_upload_checkpoints(&cp_key_path, &folder_id);
+                                        Ok::<_, tele2drive_core::CoreError>(rec)
                                     });
                                     match db_res {
-                                        Some(Ok(_)) => {
-                                            let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
-                                                "Uploaded '{file_name}' to Telegram."
-                                            )));
+                                        Some(Ok(rec)) => {
+                                            if is_thumbnail_image(&file_name) {
+                                                let src_t = local_path.clone();
+                                                let cdir_t = cache_dir.clone();
+                                                let fid_t = rec.id.clone();
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    let _ = generate_thumbnail(&src_t, &cdir_t, &fid_t);
+                                                })
+                                                .await;
+                                            }
+                                            let note = if is_compressed {
+                                                format!(
+                                                    "Uploaded '{file_name}' (Zstd compressed: {} KB -> {} KB).",
+                                                    file_size / 1024,
+                                                    upload_size / 1024
+                                                )
+                                            } else {
+                                                format!("Uploaded '{file_name}' to Telegram.")
+                                            };
+                                            let _ = evt_tx.send(WorkerEvent::StatusOk(note));
                                         }
                                         Some(Err(e)) => {
                                             let _ =
@@ -501,6 +633,88 @@ impl BackgroundWorker {
                                         }
                                         None => {}
                                     }
+                                }
+                                Err(e) => {
+                                    transfers.set_status(
+                                        &task_id,
+                                        TransferStatus::Failed(e.to_string()),
+                                    );
+                                    let _ = evt_tx.send(WorkerEvent::StatusErr(e.to_string()));
+                                }
+                            }
+
+                            if let Some(tmp) = temp_zst_path {
+                                let _ = tokio::fs::remove_file(tmp).await;
+                            }
+                        }
+
+                        WorkerCommand::PinFileOffline {
+                            file_id,
+                            cache_dir,
+                            channel_title,
+                            master_key,
+                        } => {
+                            let dest_path = cache_dir.join(format!("{file_id}.bin"));
+                            if dest_path.exists() {
+                                let _ = evt_tx.send(WorkerEvent::StatusOk(
+                                    "File sudah tersedia di cache offline & di-pin.".into(),
+                                ));
+                                continue;
+                            }
+                            let Some(c) = client.as_mut() else {
+                                let _ = evt_tx.send(WorkerEvent::StatusErr(
+                                    "Connect ke Telegram untuk mengunduh file offline.".into(),
+                                ));
+                                continue;
+                            };
+                            let file_info = store.lock().ok().and_then(|s| {
+                                let rec = s.get_file(&file_id).ok()?;
+                                let parts = s.get_file_parts(&file_id).ok()?;
+                                Some((rec, parts))
+                            });
+                            let Some((rec, parts)) = file_info else { continue; };
+                            let task_id = transfers.enqueue(
+                                &rec.name,
+                                &rec.name,
+                                TransferDirection::Download,
+                                rec.size,
+                            );
+                            let dl_target = if rec.compressed {
+                                dest_path.with_extension("zst.tmp")
+                            } else {
+                                dest_path.clone()
+                            };
+                            match c
+                                .download_to_local_file(
+                                    &channel_title,
+                                    &parts,
+                                    &dl_target,
+                                    master_key.as_ref(),
+                                    rec.encryption_nonce_hex.as_deref(),
+                                    &transfers,
+                                    &task_id,
+                                )
+                                .await
+                            {
+                                Ok(_) => {
+                                    if rec.compressed {
+                                        let src = dl_target.clone();
+                                        let dst = dest_path.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let _ = decompress_file_zstd(&src, &dst);
+                                        })
+                                        .await;
+                                        let _ = tokio::fs::remove_file(&dl_target).await;
+                                    }
+                                    if is_thumbnail_image(&rec.name)
+                                        && !thumbnail_path(&cache_dir, &file_id).exists()
+                                    {
+                                        let _ = generate_thumbnail(&dest_path, &cache_dir, &file_id);
+                                    }
+                                    let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
+                                        "'{}' berhasil di-pin & siap diakses offline!",
+                                        rec.name
+                                    )));
                                 }
                                 Err(e) => {
                                     transfers.set_status(
@@ -528,15 +742,19 @@ impl BackgroundWorker {
                                 continue;
                             };
 
-                            let parts = match store.lock().ok().map(|s| s.get_file_parts(&file_id))
-                            {
-                                Some(Ok(p)) => p,
+                            let file_info = match store.lock().ok().map(|s| {
+                                let rec = s.get_file(&file_id)?;
+                                let parts = s.get_file_parts(&file_id)?;
+                                Ok::<_, tele2drive_core::CoreError>((rec, parts))
+                            }) {
+                                Some(Ok(v)) => v,
                                 Some(Err(e)) => {
                                     let _ = evt_tx.send(WorkerEvent::StatusErr(e.to_string()));
                                     continue;
                                 }
                                 None => continue,
                             };
+                            let (rec, parts) = file_info;
 
                             let task_id = transfers.enqueue(
                                 &file_name,
@@ -545,11 +763,17 @@ impl BackgroundWorker {
                                 file_size,
                             );
 
+                            let dl_target = if rec.compressed {
+                                dest_path.with_extension("zst.tmp")
+                            } else {
+                                dest_path.clone()
+                            };
+
                             match c
                                 .download_to_local_file(
                                     &channel_title,
                                     &parts,
-                                    &dest_path,
+                                    &dl_target,
                                     master_key.as_ref(),
                                     nonce_hex.as_deref(),
                                     &transfers,
@@ -557,7 +781,33 @@ impl BackgroundWorker {
                                 )
                                 .await
                             {
-                                Ok(bytes) => {
+                                Ok(mut bytes) => {
+                                    if rec.compressed {
+                                        let src = dl_target.clone();
+                                        let dst = dest_path.clone();
+                                        match tokio::task::spawn_blocking(move || {
+                                            decompress_file_zstd(&src, &dst)
+                                        })
+                                        .await
+                                        {
+                                            Ok(Ok(dec_bytes)) => bytes = dec_bytes,
+                                            Ok(Err(e)) => {
+                                                let _ = evt_tx.send(WorkerEvent::StatusErr(
+                                                    format!("Zstd decompress failed: {e}"),
+                                                ));
+                                                let _ = tokio::fs::remove_file(&dl_target).await;
+                                                continue;
+                                            }
+                                            Err(e) => {
+                                                let _ = evt_tx.send(WorkerEvent::StatusErr(
+                                                    format!("Zstd task failed: {e}"),
+                                                ));
+                                                let _ = tokio::fs::remove_file(&dl_target).await;
+                                                continue;
+                                            }
+                                        }
+                                        let _ = tokio::fs::remove_file(&dl_target).await;
+                                    }
                                     let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
                                         "Downloaded '{file_name}' ({bytes} bytes)."
                                     )));
@@ -608,11 +858,16 @@ impl BackgroundWorker {
                                 TransferDirection::Download,
                                 rec.size,
                             );
-                            let res = c
+                            let dl_target = if rec.compressed {
+                                dest_path.with_extension("zst.tmp")
+                            } else {
+                                dest_path.clone()
+                            };
+                            let mut res = c
                                 .download_to_local_file(
                                     &channel_title,
                                     &parts,
-                                    &dest_path,
+                                    &dl_target,
                                     master_key.as_ref(),
                                     rec.encryption_nonce_hex.as_deref(),
                                     &transfers,
@@ -620,6 +875,27 @@ impl BackgroundWorker {
                                 )
                                 .await
                                 .map(|_| ());
+                            if res.is_ok() && rec.compressed {
+                                let src = dl_target.clone();
+                                let dst = dest_path.clone();
+                                res = match tokio::task::spawn_blocking(move || {
+                                    decompress_file_zstd(&src, &dst)
+                                })
+                                .await
+                                {
+                                    Ok(Ok(_)) => Ok(()),
+                                    Ok(Err(e)) => Err(e),
+                                    Err(e) => Err(tele2drive_core::CoreError::Config(e.to_string())),
+                                };
+                                let _ = tokio::fs::remove_file(&dl_target).await;
+                            }
+                            if res.is_ok()
+                                && is_thumbnail_image(&rec.name)
+                                && let Some(cdir) = dest_path.parent()
+                                && !thumbnail_path(cdir, &file_id).exists()
+                            {
+                                let _ = generate_thumbnail(&dest_path, cdir, &file_id);
+                            }
                             if let Err(ref e) = res {
                                 transfers.set_status(&task_id, TransferStatus::Failed(e.to_string()));
                             }
@@ -766,10 +1042,13 @@ impl BackgroundWorker {
                             let active =
                                 TelegramClient::connect_bot_pool(api_id, &api_hash, &tokens).await;
                             let n = active.len();
-                            _bot_pool = active;
+                            if let Some(c) = client.as_mut() {
+                                c.set_bot_pool(active.clone());
+                            }
+                            saved_bot_pool = active;
                             let _ = evt_tx.send(WorkerEvent::BotPoolConnected(n));
                             let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
-                                "Bot Pool active: {n}/{} bots connected in parallel.",
+                                "Bot Pool active: {n}/{} bots connected for parallel transfers.",
                                 tokens.len()
                             )));
                         }
@@ -882,18 +1161,26 @@ impl BackgroundWorker {
                         WorkerCommand::CleanCacheNow {
                             cache_dir,
                             cache_limit_mb,
-                        } => match enforce_cache_limit(&cache_dir, cache_limit_mb) {
-                            Ok(rep) => {
-                                let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
-                                    "Cache cleaned: {} files removed, {} KB freed.",
-                                    rep.files_removed,
-                                    rep.bytes_freed / 1024
-                                )));
+                        } => {
+                            let pinned = store
+                                .lock()
+                                .ok()
+                                .and_then(|s| s.list_pinned_file_ids().ok())
+                                .unwrap_or_default();
+                            match enforce_cache_limit(&cache_dir, cache_limit_mb, &pinned) {
+                                Ok(rep) => {
+                                    let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
+                                        "Cache cleaned: {} files removed, {} KB freed ({} pinned kept).",
+                                        rep.files_removed,
+                                        rep.bytes_freed / 1024,
+                                        pinned.len()
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::StatusErr(e.to_string()));
+                                }
                             }
-                            Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::StatusErr(e.to_string()));
-                            }
-                        },
+                        }
 
                         WorkerCommand::LoadPreview {
                             file_id,
@@ -932,11 +1219,16 @@ impl BackgroundWorker {
                                 TransferDirection::Download,
                                 rec.size,
                             );
+                            let dl_target = if rec.compressed {
+                                cache_path.with_extension("zst.tmp")
+                            } else {
+                                cache_path.clone()
+                            };
                             match c
                                 .download_to_local_file(
                                     &channel_title,
                                     &parts,
-                                    &cache_path,
+                                    &dl_target,
                                     master_key.as_ref(),
                                     rec.encryption_nonce_hex.as_deref(),
                                     &transfers,
@@ -945,6 +1237,21 @@ impl BackgroundWorker {
                                 .await
                             {
                                 Ok(_) => {
+                                    if rec.compressed {
+                                        let src = dl_target.clone();
+                                        let dst = cache_path.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let _ = decompress_file_zstd(&src, &dst);
+                                        })
+                                        .await;
+                                        let _ = tokio::fs::remove_file(&dl_target).await;
+                                    }
+                                    if is_thumbnail_image(&rec.name)
+                                        && let Some(cdir) = cache_path.parent()
+                                        && !thumbnail_path(cdir, &file_id).exists()
+                                    {
+                                        let _ = generate_thumbnail(&cache_path, cdir, &file_id);
+                                    }
                                     let _ = evt_tx.send(WorkerEvent::PreviewReady {
                                         file_name,
                                         path: cache_path,
@@ -968,7 +1275,7 @@ impl BackgroundWorker {
                         } => {
                             qr_polling = false;
                             client = None;
-                            _bot_pool.clear();
+                            saved_bot_pool.clear();
                             session_path = new_path;
                             if let Ok(mut s) = store.lock()
                                 && let Err(e) = s.switch_database(&new_db_path)
@@ -1005,7 +1312,7 @@ impl BackgroundWorker {
                         WorkerCommand::SignOut => {
                             qr_polling = false;
                             client = None;
-                            _bot_pool.clear();
+                            saved_bot_pool.clear();
                             let _ = tokio::fs::remove_file(&session_path).await;
                             let _ = evt_tx.send(WorkerEvent::QrCodeUpdated(None));
                             let _ = evt_tx.send(WorkerEvent::AuthUpdated(AuthState::Disconnected));

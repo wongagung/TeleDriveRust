@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
 authors = ["Rama Satria Wibawa"]
@@ -27,6 +27,8 @@ sha2 = "0.10"
 hex = "0.4"
 directories = "6"
 notify = "7"
+zstd = "0.13"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 
 # Cryptography (stable RustCrypto suite)
 aes = "0.8"
