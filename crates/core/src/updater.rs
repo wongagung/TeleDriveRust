@@ -118,6 +118,8 @@ pub async fn download_installer_update(
         "-fSL",
         "--proto",
         "=https",
+        "--proto-redir",
+        "=https",
         "--max-time",
         "180",
         "-H",
@@ -136,6 +138,21 @@ pub async fn download_installer_update(
     if !status.success() {
         let _ = tokio::fs::remove_file(&tmp_path).await;
         return Err(CoreError::Config("failed to download installer update".into()));
+    }
+
+    // Verify downloaded file is a non-trivial Windows PE executable ("MZ" magic, >= 100 KB)
+    let meta = tokio::fs::metadata(&tmp_path).await?;
+    let mut header = [0u8; 2];
+    {
+        use tokio::io::AsyncReadExt;
+        let mut f = tokio::fs::File::open(&tmp_path).await?;
+        let _ = f.read_exact(&mut header).await;
+    }
+    if meta.len() < 100 * 1024 || &header != b"MZ" {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(CoreError::Config(
+            "downloaded update file failed PE executable integrity check".into(),
+        ));
     }
 
     tokio::fs::rename(&tmp_path, &final_path).await?;

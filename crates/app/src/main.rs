@@ -671,7 +671,7 @@ impl Tele2DriveApp {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new("GramDrive").size(16.0).strong());
                         ui.label(
-                            egui::RichText::new("v0.8.0 · Cloud Drive")
+                            egui::RichText::new("v0.8.1 · Cloud Drive")
                                 .size(11.0)
                                 .color(p.fg_muted),
                         );
@@ -722,8 +722,12 @@ impl Tele2DriveApp {
 
                 for (tab, icon, label) in items {
                     if theme::nav_button(ui, p, self.tab == tab, icon, label).clicked() {
-                        if self.tab == NavTab::Settings && tab != NavTab::Settings {
+                        if self.tab != tab {
                             self.zeroize_sensitive_inputs();
+                            if self.tab == NavTab::Explorer {
+                                self.share_export_file = None;
+                                self.share_import_path = None;
+                            }
                         }
                         self.tab = tab;
                     }
@@ -1268,7 +1272,7 @@ impl Tele2DriveApp {
                             .hint_text("Password to protect .gdshare"),
                     );
                     if ui.button("Save .gdshare").clicked() {
-                        let pass = self.share_password_input.clone();
+                        let mut pass = self.share_password_input.clone();
                         let bundle_res = self.store.lock().ok().and_then(|st| {
                             let rec = st.get_file(&share_fid).ok()?;
                             let parts = st.get_file_parts(&share_fid).ok()?;
@@ -1297,7 +1301,9 @@ impl Tele2DriveApp {
                             })
                         });
                         if let Some(bundle) = bundle_res {
-                            match export_share_bundle(&bundle, &pass) {
+                            let enc_res = export_share_bundle(&bundle, &pass);
+                            pass.zeroize();
+                            match enc_res {
                                 Ok(bytes) => {
                                     if let Some(dest) = rfd::FileDialog::new()
                                         .set_file_name(format!("{share_fname}.gdshare"))
@@ -2205,6 +2211,14 @@ impl Tele2DriveApp {
                         IndexStore::ROOT_FOLDER_ID.to_string(),
                         "Drive Root".to_string(),
                     )];
+                    self.duplicate_groups = None;
+                    self.cloud_integrity_result = None;
+                    self.share_export_file = None;
+                    self.share_import_path = None;
+                    self.zeroize_sensitive_inputs();
+                    if let Some(srv) = &self.stream_server {
+                        srv.update_channel(&self.config.channel_title);
+                    }
                     let new_session =
                         AppConfig::session_path_for_account(&self.data_dir, &acc_id);
                     let new_db = AppConfig::db_path_for_account(&self.data_dir, &acc_id);
@@ -2799,8 +2813,8 @@ impl eframe::App for Tele2DriveApp {
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let subtitle = match self.mounter.state() {
-            MountState::Mounted { drive_letter } => format!("v0.8.0 · Mounted {drive_letter}"),
-            _ => "v0.8.0 · Unlimited Cloud Drive".to_string(),
+            MountState::Mounted { drive_letter } => format!("v0.8.1 · Mounted {drive_letter}"),
+            _ => "v0.8.1 · Unlimited Cloud Drive".to_string(),
         };
         theme::render_custom_titlebar(ctx, p, &subtitle, self.brand_icon.as_ref());
 

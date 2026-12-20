@@ -1,5 +1,5 @@
 ======================================================================
-  Welcome to GramDrive v0.8.0 — Unlimited Cloud Drive for Windows
+  Welcome to GramDrive v0.8.1 — Unlimited Cloud Drive for Windows
 ======================================================================
 
 Thank you for choosing GramDrive!

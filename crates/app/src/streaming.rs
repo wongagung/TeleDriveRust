@@ -1,7 +1,9 @@
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc as std_mpsc};
+use std::time::Duration;
 
 use tele2drive_core::IndexStore;
 use tele2drive_core::crypto::MasterKey;
@@ -11,6 +13,15 @@ use uuid::Uuid;
 use crate::worker::WorkerCommand;
 
 const STREAM_CHUNK_BYTES: usize = 512 * 1024;
+const MAX_CONCURRENT_STREAMS: usize = 16;
+const MAX_HTTP_HEADERS: usize = 64;
+
+struct ActiveConnGuard(Arc<AtomicUsize>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Local loopback-only (`127.0.0.1`) HTTP `206 Partial Content` streaming server.
 /// Enables instant video/audio playback & seeking in VLC, MPV, or browser without
@@ -36,9 +47,25 @@ impl LocalStreamServer {
 
         let srv_token = token.clone();
         let srv_channel = Arc::clone(&channel_title);
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
+                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= MAX_CONCURRENT_STREAMS {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let mut s = stream;
+                    let _ = write_simple_response(
+                        &mut s,
+                        "503 Service Unavailable",
+                        "Too many concurrent streams",
+                    );
+                    continue;
+                }
+                let guard = ActiveConnGuard(Arc::clone(&active_conns));
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+
                 let store_c = Arc::clone(&store);
                 let cache_c = cache_dir.clone();
                 let tx_c = cmd_tx.clone();
@@ -47,6 +74,7 @@ impl LocalStreamServer {
                 let tok_c = srv_token.clone();
 
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     let _ = handle_connection(stream, &store_c, &cache_c, &tx_c, &mk_c, &ch_c, &tok_c);
                 });
             }
@@ -75,6 +103,11 @@ impl LocalStreamServer {
 
 /// Open a stream URL in VLC (if installed) or fall back to the default system browser/media handler.
 pub fn open_stream_url(url: &str) -> Result<String, String> {
+    if !url.starts_with("http://127.0.0.1:")
+        || url.chars().any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '&' || c == '|')
+    {
+        return Err("Refusing to open invalid local stream URL".into());
+    }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -131,11 +164,19 @@ fn handle_connection(
     let target = parts.next().unwrap_or("");
 
     let mut range_header: Option<String> = None;
+    let mut header_count = 0usize;
     loop {
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return write_simple_response(&mut stream, "431 Request Header Fields Too Large", "Too many headers");
+        }
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
         if n == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if line.len() > 4096 {
+            return write_simple_response(&mut stream, "431 Request Header Fields Too Large", "Header too long");
         }
         if let Some((k, v)) = line.split_once(':')
             && k.trim().eq_ignore_ascii_case("range")
@@ -148,13 +189,14 @@ fn handle_connection(
         return write_simple_response(&mut stream, "405 Method Not Allowed", "Method not allowed");
     }
 
-    // Parse `/stream/<file_id>?token=<secret>`
+    // Parse `/stream/<file_id>?token=<secret>` with constant-time token comparison
     let Some((path_part, query_part)) = target.split_once('?') else {
         return write_simple_response(&mut stream, "403 Forbidden", "Missing token");
     };
     let token_ok = query_part
         .split('&')
-        .any(|kv| kv.strip_prefix("token=") == Some(expected_token));
+        .filter_map(|kv| kv.strip_prefix("token="))
+        .any(|tok| constant_time_eq(tok.as_bytes(), expected_token.as_bytes()));
     if !token_ok {
         return write_simple_response(&mut stream, "403 Forbidden", "Invalid token");
     }
@@ -167,15 +209,23 @@ fn handle_connection(
         None => return write_simple_response(&mut stream, "404 Not Found", "File not found"),
     };
 
+    let cache_path = cache_dir.join(format!("{file_id}.bin"));
+    if file_rec.compressed && !cache_path.exists() {
+        return write_simple_response(
+            &mut stream,
+            "400 Bad Request",
+            "Compressed files must be cached/downloaded before streaming",
+        );
+    }
+
     let total_size = file_rec.size;
     let mime = guess_mime(&file_rec.name);
-    let (start, end, is_partial) = parse_range(range_header.as_deref(), total_size);
-    if total_size > 0 && start >= total_size {
+    let Some((start, end, is_partial)) = parse_range(range_header.as_deref(), total_size) else {
         let hdr = format!(
             "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{total_size}\r\nConnection: close\r\n\r\n"
         );
         return stream.write_all(hdr.as_bytes());
-    }
+    };
 
     let content_len = if total_size == 0 { 0 } else { end - start + 1 };
     let status = if is_partial {
@@ -198,7 +248,6 @@ fn handle_connection(
     }
 
     // Serve from local cache if already cached
-    let cache_path = cache_dir.join(format!("{file_id}.bin"));
     if cache_path.exists() {
         let mut f = std::fs::File::open(&cache_path)?;
         f.seek(SeekFrom::Start(start))?;
@@ -254,28 +303,52 @@ fn handle_connection(
     Ok(())
 }
 
-fn parse_range(header: Option<&str>, total_size: u64) -> (u64, u64, bool) {
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn parse_range(header: Option<&str>, total_size: u64) -> Option<(u64, u64, bool)> {
     if total_size == 0 {
-        return (0, 0, false);
+        return Some((0, 0, false));
     }
     let Some(h) = header.and_then(|s| s.strip_prefix("bytes=")) else {
-        return (0, total_size - 1, false);
+        return Some((0, total_size - 1, false));
     };
     let first_range = h.split(',').next().unwrap_or("").trim();
-    let Some((s_str, e_str)) = first_range.split_once('-') else {
-        return (0, total_size - 1, false);
-    };
-    let start = s_str.trim().parse::<u64>().unwrap_or(0);
-    let end = if e_str.trim().is_empty() {
+    let (s_str, e_str) = first_range.split_once('-')?;
+    let s_str = s_str.trim();
+    let e_str = e_str.trim();
+
+    if s_str.is_empty() {
+        // Suffix byte range: `bytes=-N` (last N bytes — critical for MP4 moov atom seeking!)
+        let suffix_len = e_str.parse::<u64>().ok()?;
+        if suffix_len == 0 {
+            return None;
+        }
+        let start = total_size.saturating_sub(suffix_len);
+        return Some((start, total_size - 1, true));
+    }
+
+    let start = s_str.parse::<u64>().ok()?;
+    if start >= total_size {
+        return None;
+    }
+    let end = if e_str.is_empty() {
         total_size - 1
     } else {
-        e_str
-            .trim()
-            .parse::<u64>()
-            .unwrap_or(total_size - 1)
-            .min(total_size - 1)
+        e_str.parse::<u64>().ok()?.min(total_size - 1)
     };
-    (start, end.max(start), true)
+    if start > end {
+        return None;
+    }
+    Some((start, end, true))
 }
 
 fn guess_mime(name: &str) -> &'static str {

@@ -3,10 +3,12 @@ use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore;
 use scrypt::{Params as ScryptParams, scrypt};
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::{CoreError, Result};
 
 const SHARE_MAGIC: &[u8; 8] = b"GDSHARE1";
+const MAX_SHARE_BUNDLE_BYTES: usize = 1024 * 1024; // 1 MiB cap to prevent OOM on untrusted files
 
 /// Portable 0-byte file pointer bundle (`.gdshare`) for sharing Telegram cloud files
 /// between GramDrive users without re-uploading.
@@ -39,9 +41,10 @@ pub fn export_share_bundle(bundle: &ShareBundle, share_password: &str) -> Result
     rng.fill_bytes(&mut salt);
     rng.fill_bytes(&mut nonce_bytes);
 
-    let key = derive_share_key(share_password, &salt)?;
+    let mut key = derive_share_key(share_password, &salt)?;
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| CoreError::Crypto(format!("invalid share key: {e}")))?;
+    key.zeroize();
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), json.as_slice())
         .map_err(|e| CoreError::Crypto(format!("share encrypt failed: {e}")))?;
@@ -56,6 +59,11 @@ pub fn export_share_bundle(bundle: &ShareBundle, share_password: &str) -> Result
 
 /// Decrypt and parse a `.gdshare` file using the share password.
 pub fn import_share_bundle(data: &[u8], share_password: &str) -> Result<ShareBundle> {
+    if data.len() > MAX_SHARE_BUNDLE_BYTES {
+        return Err(CoreError::Crypto(
+            ".gdshare file exceeds maximum allowed size (1 MiB)".into(),
+        ));
+    }
     if data.len() <= SHARE_MAGIC.len() + 16 + 12 || &data[..8] != SHARE_MAGIC {
         return Err(CoreError::Crypto(
             "invalid .gdshare file header".into(),
@@ -65,14 +73,36 @@ pub fn import_share_bundle(data: &[u8], share_password: &str) -> Result<ShareBun
     let nonce_bytes = &data[24..36];
     let ciphertext = &data[36..];
 
-    let key = derive_share_key(share_password, salt)?;
+    let mut key = derive_share_key(share_password, salt)?;
     let cipher = Aes256Gcm::new_from_slice(&key)
         .map_err(|e| CoreError::Crypto(format!("invalid share key: {e}")))?;
+    key.zeroize();
     let plaintext = cipher
         .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
         .map_err(|_| CoreError::Crypto("wrong share password or corrupted .gdshare file".into()))?;
 
     let bundle: ShareBundle = serde_json::from_slice(&plaintext)?;
+    if bundle.version != 1 {
+        return Err(CoreError::Crypto(format!(
+            "unsupported .gdshare version: {}",
+            bundle.version
+        )));
+    }
+    let trimmed_name = bundle.file_name.trim();
+    if trimmed_name.is_empty()
+        || trimmed_name == "."
+        || trimmed_name == ".."
+        || trimmed_name.contains('/')
+        || trimmed_name.contains('\\')
+        || trimmed_name.contains('\0')
+    {
+        return Err(CoreError::InvalidPath(bundle.file_name));
+    }
+    if bundle.parts.is_empty() {
+        return Err(CoreError::Crypto(
+            ".gdshare bundle contains no Telegram file parts".into(),
+        ));
+    }
     Ok(bundle)
 }
 
