@@ -538,14 +538,26 @@ impl BackgroundWorker {
                                 .await
                                 .map(|m| m.len())
                                 .unwrap_or(file_size);
+                            let file_mtime = tokio::fs::metadata(&local_path)
+                                .await
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
 
                             let cp_key_path = local_path.to_string_lossy().to_string();
                             let existing_cps = store
                                 .lock()
                                 .ok()
                                 .and_then(|s| {
-                                    s.load_upload_checkpoints(&cp_key_path, &folder_id, upload_size)
-                                        .ok()
+                                    s.load_upload_checkpoints(
+                                        &cp_key_path,
+                                        &folder_id,
+                                        upload_size,
+                                        file_mtime,
+                                    )
+                                    .ok()
                                 })
                                 .unwrap_or_default();
 
@@ -575,6 +587,7 @@ impl BackgroundWorker {
                                                 &cp_path_cb,
                                                 &cp_folder_cb,
                                                 upload_size,
+                                                file_mtime,
                                                 cp.part_index,
                                                 cp.offset,
                                                 cp.size,
@@ -588,12 +601,37 @@ impl BackgroundWorker {
                                 .await
                             {
                                 Ok(uploaded) => {
+                                    // Always record the original plaintext file's SHA-256 so deduplication
+                                    // works consistently even when Smart Zstd Compression is enabled!
+                                    let final_sha256 = if is_compressed {
+                                        let orig = local_path.clone();
+                                        tokio::task::spawn_blocking(move || -> Option<String> {
+                                            let mut f = std::fs::File::open(&orig).ok()?;
+                                            let mut h = Sha256::new();
+                                            let mut buf = vec![0u8; 256 * 1024];
+                                            loop {
+                                                let n = std::io::Read::read(&mut f, &mut buf).ok()?;
+                                                if n == 0 {
+                                                    break;
+                                                }
+                                                h.update(&buf[..n]);
+                                            }
+                                            Some(hex::encode(h.finalize()))
+                                        })
+                                        .await
+                                        .ok()
+                                        .flatten()
+                                        .unwrap_or_else(|| uploaded.sha256.clone())
+                                    } else {
+                                        uploaded.sha256.clone()
+                                    };
+
                                     let db_res = store.lock().ok().map(|s| {
                                         let rec = s.upsert_file(
                                             &folder_id,
                                             &file_name,
                                             file_size,
-                                            Some(&uploaded.sha256),
+                                            Some(&final_sha256),
                                             None,
                                             uploaded.encrypted,
                                             uploaded.encryption_nonce_hex.as_deref(),
@@ -679,16 +717,13 @@ impl BackgroundWorker {
                                 TransferDirection::Download,
                                 rec.size,
                             );
-                            let dl_target = if rec.compressed {
-                                dest_path.with_extension("zst.tmp")
-                            } else {
-                                dest_path.clone()
-                            };
+                            let dl_tmp = dest_path.with_extension("dl.tmp");
+                            let dec_tmp = dest_path.with_extension("dec.tmp");
                             match c
                                 .download_to_local_file(
                                     &channel_title,
                                     &parts,
-                                    &dl_target,
+                                    &dl_tmp,
                                     master_key.as_ref(),
                                     rec.encryption_nonce_hex.as_deref(),
                                     &transfers,
@@ -697,14 +732,33 @@ impl BackgroundWorker {
                                 .await
                             {
                                 Ok(_) => {
-                                    if rec.compressed {
-                                        let src = dl_target.clone();
-                                        let dst = dest_path.clone();
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            let _ = decompress_file_zstd(&src, &dst);
-                                        })
-                                        .await;
-                                        let _ = tokio::fs::remove_file(&dl_target).await;
+                                    let finalize_ok = if rec.compressed {
+                                        let src = dl_tmp.clone();
+                                        let dst = dec_tmp.clone();
+                                        let ok = matches!(
+                                            tokio::task::spawn_blocking(move || {
+                                                decompress_file_zstd(&src, &dst)
+                                            })
+                                            .await,
+                                            Ok(Ok(_))
+                                        );
+                                        let _ = tokio::fs::remove_file(&dl_tmp).await;
+                                        if ok {
+                                            tokio::fs::rename(&dec_tmp, &dest_path).await.is_ok()
+                                        } else {
+                                            let _ = tokio::fs::remove_file(&dec_tmp).await;
+                                            false
+                                        }
+                                    } else {
+                                        tokio::fs::rename(&dl_tmp, &dest_path).await.is_ok()
+                                    };
+                                    if !finalize_ok {
+                                        let _ = tokio::fs::remove_file(&dl_tmp).await;
+                                        let _ = tokio::fs::remove_file(&dec_tmp).await;
+                                        let _ = evt_tx.send(WorkerEvent::StatusErr(
+                                            "Failed to finalize offline cache file.".into(),
+                                        ));
+                                        continue;
                                     }
                                     if is_thumbnail_image(&rec.name)
                                         && !thumbnail_path(&cache_dir, &file_id).exists()
@@ -717,6 +771,7 @@ impl BackgroundWorker {
                                     )));
                                 }
                                 Err(e) => {
+                                    let _ = tokio::fs::remove_file(&dl_tmp).await;
                                     transfers.set_status(
                                         &task_id,
                                         TransferStatus::Failed(e.to_string()),
@@ -858,16 +913,13 @@ impl BackgroundWorker {
                                 TransferDirection::Download,
                                 rec.size,
                             );
-                            let dl_target = if rec.compressed {
-                                dest_path.with_extension("zst.tmp")
-                            } else {
-                                dest_path.clone()
-                            };
+                            let dl_tmp = dest_path.with_extension("dl.tmp");
+                            let dec_tmp = dest_path.with_extension("dec.tmp");
                             let mut res = c
                                 .download_to_local_file(
                                     &channel_title,
                                     &parts,
-                                    &dl_target,
+                                    &dl_tmp,
                                     master_key.as_ref(),
                                     rec.encryption_nonce_hex.as_deref(),
                                     &transfers,
@@ -875,19 +927,32 @@ impl BackgroundWorker {
                                 )
                                 .await
                                 .map(|_| ());
-                            if res.is_ok() && rec.compressed {
-                                let src = dl_target.clone();
-                                let dst = dest_path.clone();
-                                res = match tokio::task::spawn_blocking(move || {
-                                    decompress_file_zstd(&src, &dst)
-                                })
-                                .await
-                                {
-                                    Ok(Ok(_)) => Ok(()),
-                                    Ok(Err(e)) => Err(e),
-                                    Err(e) => Err(tele2drive_core::CoreError::Config(e.to_string())),
-                                };
-                                let _ = tokio::fs::remove_file(&dl_target).await;
+                            if res.is_ok() {
+                                if rec.compressed {
+                                    let src = dl_tmp.clone();
+                                    let dst = dec_tmp.clone();
+                                    res = match tokio::task::spawn_blocking(move || {
+                                        decompress_file_zstd(&src, &dst)
+                                    })
+                                    .await
+                                    {
+                                        Ok(Ok(_)) => tokio::fs::rename(&dec_tmp, &dest_path)
+                                            .await
+                                            .map_err(tele2drive_core::CoreError::Io),
+                                        Ok(Err(e)) => Err(e),
+                                        Err(e) => {
+                                            Err(tele2drive_core::CoreError::Config(e.to_string()))
+                                        }
+                                    };
+                                    let _ = tokio::fs::remove_file(&dl_tmp).await;
+                                    let _ = tokio::fs::remove_file(&dec_tmp).await;
+                                } else {
+                                    res = tokio::fs::rename(&dl_tmp, &dest_path)
+                                        .await
+                                        .map_err(tele2drive_core::CoreError::Io);
+                                }
+                            } else {
+                                let _ = tokio::fs::remove_file(&dl_tmp).await;
                             }
                             if res.is_ok()
                                 && is_thumbnail_image(&rec.name)
@@ -1219,16 +1284,13 @@ impl BackgroundWorker {
                                 TransferDirection::Download,
                                 rec.size,
                             );
-                            let dl_target = if rec.compressed {
-                                cache_path.with_extension("zst.tmp")
-                            } else {
-                                cache_path.clone()
-                            };
+                            let dl_tmp = cache_path.with_extension("dl.tmp");
+                            let dec_tmp = cache_path.with_extension("dec.tmp");
                             match c
                                 .download_to_local_file(
                                     &channel_title,
                                     &parts,
-                                    &dl_target,
+                                    &dl_tmp,
                                     master_key.as_ref(),
                                     rec.encryption_nonce_hex.as_deref(),
                                     &transfers,
@@ -1237,14 +1299,33 @@ impl BackgroundWorker {
                                 .await
                             {
                                 Ok(_) => {
-                                    if rec.compressed {
-                                        let src = dl_target.clone();
-                                        let dst = cache_path.clone();
-                                        let _ = tokio::task::spawn_blocking(move || {
-                                            let _ = decompress_file_zstd(&src, &dst);
-                                        })
-                                        .await;
-                                        let _ = tokio::fs::remove_file(&dl_target).await;
+                                    let ok = if rec.compressed {
+                                        let src = dl_tmp.clone();
+                                        let dst = dec_tmp.clone();
+                                        let decomp = matches!(
+                                            tokio::task::spawn_blocking(move || {
+                                                decompress_file_zstd(&src, &dst)
+                                            })
+                                            .await,
+                                            Ok(Ok(_))
+                                        );
+                                        let _ = tokio::fs::remove_file(&dl_tmp).await;
+                                        if decomp {
+                                            tokio::fs::rename(&dec_tmp, &cache_path).await.is_ok()
+                                        } else {
+                                            let _ = tokio::fs::remove_file(&dec_tmp).await;
+                                            false
+                                        }
+                                    } else {
+                                        tokio::fs::rename(&dl_tmp, &cache_path).await.is_ok()
+                                    };
+                                    if !ok {
+                                        let _ = tokio::fs::remove_file(&dl_tmp).await;
+                                        let _ = tokio::fs::remove_file(&dec_tmp).await;
+                                        let _ = evt_tx.send(WorkerEvent::StatusErr(
+                                            "Failed to finalize preview cache file.".into(),
+                                        ));
+                                        continue;
                                     }
                                     if is_thumbnail_image(&rec.name)
                                         && let Some(cdir) = cache_path.parent()
@@ -1258,6 +1339,7 @@ impl BackgroundWorker {
                                     });
                                 }
                                 Err(e) => {
+                                    let _ = tokio::fs::remove_file(&dl_tmp).await;
                                     transfers.set_status(
                                         &task_id,
                                         TransferStatus::Failed(e.to_string()),

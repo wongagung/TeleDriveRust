@@ -229,6 +229,7 @@ mod live {
         storage_chat: Option<PackedChat>,
         dialog_cache: HashMap<i64, PackedChat>,
         bot_pool: Vec<Client>,
+        bot_chat_cache: HashMap<(usize, i64), Option<PackedChat>>,
     }
 
     impl TelegramClient {
@@ -256,16 +257,39 @@ mod live {
                 storage_chat: None,
                 dialog_cache: HashMap::new(),
                 bot_pool: Vec::new(),
+                bot_chat_cache: HashMap::new(),
             })
         }
 
         /// Attach connected Bot Pool clients to accelerate parallel multi-part transfers.
         pub fn set_bot_pool(&mut self, bots: Vec<Client>) {
             self.bot_pool = bots;
+            self.bot_chat_cache.clear();
         }
 
         pub fn bot_pool_len(&self) -> usize {
             self.bot_pool.len()
+        }
+
+        /// Resolve a target channel using a specific bot's own MTProto session so the
+        /// `PackedChat.access_hash` belongs to that bot (avoiding `CHANNEL_INVALID`).
+        async fn resolve_bot_chat(&mut self, bot_idx: usize, channel_id: i64) -> Option<PackedChat> {
+            if let Some(cached) = self.bot_chat_cache.get(&(bot_idx, channel_id)) {
+                return *cached;
+            }
+            let bot = self.bot_pool.get(bot_idx)?.clone();
+            let mut found = None;
+            let mut iter = bot.iter_dialogs();
+            while let Ok(Some(d)) = iter.next().await {
+                let packed = d.chat().pack();
+                self.bot_chat_cache.insert((bot_idx, d.chat().id()), Some(packed));
+                if d.chat().id() == channel_id {
+                    found = Some(packed);
+                    break;
+                }
+            }
+            self.bot_chat_cache.entry((bot_idx, channel_id)).or_insert(found);
+            found
         }
 
         /// Request or poll a QR login token (`tg://login?token=...`).
@@ -651,9 +675,18 @@ mod live {
 
             let start = Instant::now();
             let on_part_done = std::sync::Arc::new(on_part_done);
+            let total_parts = part_slices.len();
 
             // Fast parallel path when a large file spans multiple parts and parallel_workers > 1
-            if part_slices.len() > 1 && parallel_workers > 1 {
+            if total_parts > 1 && parallel_workers > 1 {
+                // Pre-resolve bot-specific PackedChats so bots only participate when they have valid access_hash
+                let mut verified_bots: Vec<(Client, PackedChat)> = Vec::new();
+                for bot_idx in 0..self.bot_pool.len() {
+                    if let Some(bot_chat) = self.resolve_bot_chat(bot_idx, active_chat.id).await {
+                        verified_bots.push((self.bot_pool[bot_idx].clone(), bot_chat));
+                    }
+                }
+
                 let concurrency = parallel_workers.clamp(2, 4);
                 let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency));
                 let bytes_sent_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -705,15 +738,15 @@ mod live {
                         .await
                         .map_err(|e| CoreError::Telegram(format!("semaphore error: {e}")))?;
 
-                    // Round-robin across Bot Pool + main user client (with automatic fallback to user client)
+                    // Round-robin across verified Bot Pool clients (with bot's own PackedChat) + user client
                     let user_client = self.client.clone();
-                    let worker_client = if !self.bot_pool.is_empty()
-                        && !(slice.part_index as usize).is_multiple_of(self.bot_pool.len() + 1)
+                    let (worker_client, worker_chat) = if !verified_bots.is_empty()
+                        && !(slice.part_index as usize).is_multiple_of(verified_bots.len() + 1)
                     {
-                        let bot_idx = (slice.part_index as usize) % self.bot_pool.len();
-                        self.bot_pool[bot_idx].clone()
+                        let bot_idx = (slice.part_index as usize) % verified_bots.len();
+                        verified_bots[bot_idx].clone()
                     } else {
-                        user_client.clone()
+                        (user_client.clone(), active_chat)
                     };
 
                     let path_clone = local_path.to_path_buf();
@@ -741,8 +774,9 @@ mod live {
                             slice.size
                         );
 
-                        // Try assigned worker_client first; if it's a bot that fails, fall back to user_client
-                        let mut active_client = worker_client;
+                        // Try assigned worker_client + worker_chat first; fall back to (user_client, active_chat)
+                        let mut cur_client = worker_client;
+                        let mut cur_chat = worker_chat;
                         let mut attempts = 0u8;
                         let msg = loop {
                             let mut file = File::open(&path_clone).await?;
@@ -755,14 +789,14 @@ mod live {
                                 file_nonce,
                                 None,
                             );
-                            match active_client
+                            match cur_client
                                 .upload_stream(&mut reader, slice.size as usize, upload_name.clone())
                                 .await
                             {
                                 Ok(uploaded) => {
-                                    match active_client
+                                    match cur_client
                                         .send_message(
-                                            active_chat,
+                                            cur_chat,
                                             InputMessage::text(caption.clone()).file(uploaded),
                                         )
                                         .await
@@ -771,8 +805,8 @@ mod live {
                                         Err(e) => {
                                             let err_str = e.to_string();
                                             attempts += 1;
-                                            // Bot might not be an admin in the channel -> fall back to user client
-                                            active_client = user_client.clone();
+                                            cur_client = user_client.clone();
+                                            cur_chat = active_chat;
                                             if attempts <= 5 {
                                                 let wait_s = parse_flood_wait_seconds(&err_str)
                                                     .map(|w| w + 1)
@@ -789,7 +823,8 @@ mod live {
                                 Err(e) => {
                                     let err_str = e.to_string();
                                     attempts += 1;
-                                    active_client = user_client.clone();
+                                    cur_client = user_client.clone();
+                                    cur_chat = active_chat;
                                     if attempts <= 5 {
                                         let wait_s = parse_flood_wait_seconds(&err_str)
                                             .map(|w| w + 1)
@@ -804,13 +839,15 @@ mod live {
                             }
                         };
 
-                        cb(UploadCheckpoint {
-                            part_index: slice.part_index,
-                            offset: slice.offset,
-                            size: slice.size,
-                            telegram_channel_id: active_chat.id,
-                            telegram_message_id: msg.id(),
-                        });
+                        if !encrypted {
+                            cb(UploadCheckpoint {
+                                part_index: slice.part_index,
+                                offset: slice.offset,
+                                size: slice.size,
+                                telegram_channel_id: active_chat.id,
+                                telegram_message_id: msg.id(),
+                            });
+                        }
 
                         let sent = sent_counter
                             .fetch_add(slice.size, std::sync::atomic::Ordering::Relaxed)
@@ -1028,13 +1065,15 @@ mod live {
                     active_chat.id,
                     msg.id(),
                 ));
-                on_part_done(UploadCheckpoint {
-                    part_index: slice.part_index,
-                    offset: slice.offset,
-                    size: slice.size,
-                    telegram_channel_id: active_chat.id,
-                    telegram_message_id: msg.id(),
-                });
+                if !encrypted && total_parts > 1 {
+                    on_part_done(UploadCheckpoint {
+                        part_index: slice.part_index,
+                        offset: slice.offset,
+                        size: slice.size,
+                        telegram_channel_id: active_chat.id,
+                        telegram_message_id: msg.id(),
+                    });
+                }
 
                 bytes_sent += slice.size;
                 let elapsed = start.elapsed().as_secs_f64().max(0.001);
@@ -1088,20 +1127,29 @@ mod live {
                     f.set_len(total_len).await?;
                 }
 
-                // Resolve chats up front on the user client
+                // Resolve user chats and verified per-bot chats up front
                 let mut resolved_parts = Vec::with_capacity(parts.len());
-                for p in parts {
-                    let chat = self
+                for (idx, p) in parts.iter().enumerate() {
+                    let user_chat = self
                         .resolve_chat_for_part(p.telegram_channel_id, channel_title)
                         .await?;
-                    resolved_parts.push((p.clone(), chat));
+                    let mut bot_assignment: Option<(Client, PackedChat)> = None;
+                    if !self.bot_pool.is_empty() && !idx.is_multiple_of(self.bot_pool.len() + 1) {
+                        let bot_idx = idx % self.bot_pool.len();
+                        if let Some(bot_chat) =
+                            self.resolve_bot_chat(bot_idx, p.telegram_channel_id).await
+                        {
+                            bot_assignment = Some((self.bot_pool[bot_idx].clone(), bot_chat));
+                        }
+                    }
+                    resolved_parts.push((p.clone(), user_chat, bot_assignment));
                 }
 
                 let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
                 let written_atomic = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let mut join_set: tokio::task::JoinSet<Result<()>> = tokio::task::JoinSet::new();
 
-                for (idx, (part, chat)) in resolved_parts.into_iter().enumerate() {
+                for (part, user_chat, bot_assignment) in resolved_parts {
                     let permit = sem
                         .clone()
                         .acquire_owned()
@@ -1109,12 +1157,9 @@ mod live {
                         .map_err(|e| CoreError::Telegram(format!("semaphore error: {e}")))?;
 
                     let user_client = self.client.clone();
-                    let worker_client = if !self.bot_pool.is_empty()
-                        && !idx.is_multiple_of(self.bot_pool.len() + 1)
-                    {
-                        self.bot_pool[idx % self.bot_pool.len()].clone()
-                    } else {
-                        user_client.clone()
+                    let (worker_client, worker_chat, started_with_bot) = match bot_assignment {
+                        Some((bc, bchat)) => (bc, bchat, true),
+                        None => (user_client.clone(), user_chat, false),
                     };
 
                     let dest = dest_path.to_path_buf();
@@ -1126,16 +1171,20 @@ mod live {
                     join_set.spawn(async move {
                         let _permit = permit;
                         let mut active_client = worker_client;
+                        let mut active_chat = worker_chat;
+                        let mut using_bot = started_with_bot;
                         let mut attempts = 0u8;
                         loop {
                             let msgs = match active_client
-                                .get_messages_by_id(chat, &[part.telegram_message_id])
+                                .get_messages_by_id(active_chat, &[part.telegram_message_id])
                                 .await
                             {
                                 Ok(m) => m,
                                 Err(e) => {
                                     attempts += 1;
                                     active_client = user_client.clone();
+                                    active_chat = user_chat;
+                                    using_bot = false;
                                     if attempts <= 4 {
                                         tokio::time::sleep(std::time::Duration::from_secs(
                                             1u64 << attempts.min(4),
@@ -1148,12 +1197,19 @@ mod live {
                                     )));
                                 }
                             };
-                            let msg = msgs.into_iter().flatten().next().ok_or_else(|| {
-                                CoreError::NotFound(format!(
+                            let Some(msg) = msgs.into_iter().flatten().next() else {
+                                if using_bot {
+                                    // Bot cannot see this message -> cleanly fall back to user client
+                                    active_client = user_client.clone();
+                                    active_chat = user_chat;
+                                    using_bot = false;
+                                    continue;
+                                }
+                                return Err(CoreError::NotFound(format!(
                                     "telegram message {}",
                                     part.telegram_message_id
-                                ))
-                            })?;
+                                )));
+                            };
                             let media = msg.media().ok_or_else(|| {
                                 CoreError::NotFound("message has no media".into())
                             })?;
@@ -1193,6 +1249,8 @@ mod live {
                                     Err(e) => {
                                         attempts += 1;
                                         active_client = user_client.clone();
+                                        active_chat = user_chat;
+                                        using_bot = false;
                                         if attempts <= 4 {
                                             let err_str = e.to_string();
                                             let wait_s = parse_flood_wait_seconds(&err_str)

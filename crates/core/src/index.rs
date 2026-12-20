@@ -198,6 +198,7 @@ impl IndexStore {
                 file_path TEXT NOT NULL,
                 folder_id TEXT NOT NULL,
                 total_size INTEGER NOT NULL,
+                file_mtime INTEGER NOT NULL DEFAULT 0,
                 part_index INTEGER NOT NULL,
                 offset INTEGER NOT NULL,
                 size INTEGER NOT NULL,
@@ -222,6 +223,10 @@ impl IndexStore {
         );
         let _ = self.conn.execute(
             "ALTER TABLE files ADD COLUMN compressed INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = self.conn.execute(
+            "ALTER TABLE upload_checkpoints ADD COLUMN file_mtime INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -899,6 +904,7 @@ impl IndexStore {
         file_path: &str,
         folder_id: &str,
         total_size: u64,
+        file_mtime: i64,
         part_index: u32,
         offset: u64,
         size: u64,
@@ -908,11 +914,12 @@ impl IndexStore {
         let ts = Utc::now().to_rfc3339();
         self.conn.execute(
             "INSERT INTO upload_checkpoints (
-                file_path, folder_id, total_size, part_index, offset, size,
+                file_path, folder_id, total_size, file_mtime, part_index, offset, size,
                 telegram_channel_id, telegram_message_id, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(file_path, folder_id, part_index) DO UPDATE SET
                total_size = excluded.total_size,
+               file_mtime = excluded.file_mtime,
                offset = excluded.offset,
                size = excluded.size,
                telegram_channel_id = excluded.telegram_channel_id,
@@ -922,6 +929,7 @@ impl IndexStore {
                 file_path,
                 folder_id,
                 total_size as i64,
+                file_mtime,
                 part_index as i64,
                 offset as i64,
                 size as i64,
@@ -933,28 +941,32 @@ impl IndexStore {
         Ok(())
     }
 
-    /// Load previously completed part checkpoints for an interrupted upload of matching size.
+    /// Load previously completed part checkpoints for an interrupted upload of matching size AND mtime.
     pub fn load_upload_checkpoints(
         &self,
         file_path: &str,
         folder_id: &str,
         total_size: u64,
+        file_mtime: i64,
     ) -> Result<Vec<UploadCheckpoint>> {
         let mut stmt = self.conn.prepare(
             "SELECT part_index, offset, size, telegram_channel_id, telegram_message_id
              FROM upload_checkpoints
-             WHERE file_path = ?1 AND folder_id = ?2 AND total_size = ?3
+             WHERE file_path = ?1 AND folder_id = ?2 AND total_size = ?3 AND file_mtime = ?4
              ORDER BY part_index ASC",
         )?;
-        let rows = stmt.query_map(params![file_path, folder_id, total_size as i64], |r| {
-            Ok(UploadCheckpoint {
-                part_index: r.get::<_, i64>(0)? as u32,
-                offset: r.get::<_, i64>(1)? as u64,
-                size: r.get::<_, i64>(2)? as u64,
-                telegram_channel_id: r.get(3)?,
-                telegram_message_id: r.get(4)?,
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![file_path, folder_id, total_size as i64, file_mtime],
+            |r| {
+                Ok(UploadCheckpoint {
+                    part_index: r.get::<_, i64>(0)? as u32,
+                    offset: r.get::<_, i64>(1)? as u64,
+                    size: r.get::<_, i64>(2)? as u64,
+                    telegram_channel_id: r.get(3)?,
+                    telegram_message_id: r.get(4)?,
+                })
+            },
+        )?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -1093,5 +1105,24 @@ mod tests {
         store.restore_file(&file.id).unwrap();
         assert_eq!(store.search_files("laporan", 10).unwrap().len(), 1);
         assert_eq!(store.stats().unwrap().total_files, 1);
+
+        // Upload checkpoints must invalidate when mtime changes even if size matches
+        store
+            .save_upload_checkpoint("C:\\big.bin", &docs.id, 4_000_000_000, 1700000001, 0, 0, 1_900_000_000, -10012345, 99)
+            .unwrap();
+        assert_eq!(
+            store
+                .load_upload_checkpoints("C:\\big.bin", &docs.id, 4_000_000_000, 1700000001)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .load_upload_checkpoints("C:\\big.bin", &docs.id, 4_000_000_000, 1700000002)
+                .unwrap()
+                .is_empty()
+        );
+        store.clear_upload_checkpoints("C:\\big.bin", &docs.id).unwrap();
     }
 }

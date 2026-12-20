@@ -29,6 +29,7 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use uuid::Uuid;
 use worker::{BackgroundWorker, WorkerCommand, WorkerEvent};
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NavTab {
@@ -404,23 +405,29 @@ impl Tele2DriveApp {
             let _ = std::fs::write(&hb_path, now_secs.to_string());
         }
 
-        // Poll Windows Explorer right-click upload inbox once connected
+        // Poll Windows Explorer right-click atomic inbox directory once connected (race-free)
         if matches!(self.auth_state, AuthState::Connected { .. })
             && self.last_inbox_poll.elapsed() >= std::time::Duration::from_secs(1)
         {
             self.last_inbox_poll = std::time::Instant::now();
-            let inbox_path = self.data_dir.join("upload_inbox.txt");
-            if inbox_path.exists()
-                && let Ok(contents) = std::fs::read_to_string(&inbox_path)
+            let inbox_dir = self.data_dir.join("inbox");
+            if inbox_dir.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&inbox_dir)
             {
-                let _ = std::fs::remove_file(&inbox_path);
                 let mut total = 0usize;
-                for line in contents.lines() {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        let p = PathBuf::from(trimmed);
-                        if p.exists() {
-                            total += self.queue_upload_path(IndexStore::ROOT_FOLDER_ID, &p);
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    if entry_path.extension().and_then(|e| e.to_str()) != Some("path") {
+                        continue;
+                    }
+                    if let Ok(contents) = std::fs::read_to_string(&entry_path) {
+                        let _ = std::fs::remove_file(&entry_path);
+                        let trimmed = contents.trim();
+                        if !trimmed.is_empty() {
+                            let p = PathBuf::from(trimmed);
+                            if p.exists() {
+                                total += self.queue_upload_path(IndexStore::ROOT_FOLDER_ID, &p);
+                            }
                         }
                     }
                 }
@@ -431,6 +438,17 @@ impl Tele2DriveApp {
                 }
             }
         }
+    }
+
+    fn zeroize_sensitive_inputs(&mut self) {
+        if let Some(ref mut rk) = self.recovery_key_display {
+            rk.zeroize();
+        }
+        self.recovery_key_display = None;
+        self.recovery_key_input.zeroize();
+        self.recovery_new_pass_input.zeroize();
+        self.enc_password_input.zeroize();
+        self.enc_confirm_input.zeroize();
     }
 
     fn ensure_remote_folder(&self, name: &str) -> String {
@@ -648,6 +666,9 @@ impl Tele2DriveApp {
 
                 for (tab, icon, label) in items {
                     if theme::nav_button(ui, p, self.tab == tab, icon, label).clicked() {
+                        if self.tab == NavTab::Settings && tab != NavTab::Settings {
+                            self.zeroize_sensitive_inputs();
+                        }
                         self.tab = tab;
                     }
                     ui.add_space(3.0);
@@ -1343,6 +1364,12 @@ impl Tele2DriveApp {
                         .weak(),
                 );
             } else if self.grid_view {
+                const MAX_THUMBS_PER_FRAME: usize = 4;
+                const MAX_THUMB_CACHE_ENTRIES: usize = 256;
+                let mut thumbs_loaded_this_frame = 0usize;
+                if self.thumb_cache.len() > MAX_THUMB_CACHE_ENTRIES {
+                    self.thumb_cache.clear();
+                }
                 ui.horizontal_wrapped(|ui| {
                     for entry in entries {
                         match entry {
@@ -1372,32 +1399,28 @@ impl Tele2DriveApp {
                                 let cat = tele2drive_core::classify_filename(&file.name);
                                 let cache_dir = self.data_dir.join("cache");
                                 let thumb_jpg = thumbnail_path(&cache_dir, &file.id);
-                                let cache_path = cache_dir.join(format!("{}.bin", file.id));
-                                if cat == "Photos" && !self.thumb_cache.contains_key(&file.id) {
-                                    let img_src = if thumb_jpg.exists() {
-                                        Some(thumb_jpg)
-                                    } else if cache_path.exists() {
-                                        Some(cache_path)
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(src) = img_src
-                                        && let Ok(bytes) = std::fs::read(&src)
-                                        && let Ok(img) = image::load_from_memory(&bytes)
-                                    {
-                                        let thumb = img.thumbnail(128, 72).to_rgba8();
-                                        let sz = [thumb.width() as usize, thumb.height() as usize];
-                                        let ci = egui::ColorImage::from_rgba_unmultiplied(
-                                            sz,
-                                            thumb.as_raw(),
-                                        );
-                                        let tex = ctx_clone.load_texture(
-                                            format!("thumb_{}", file.id),
-                                            ci,
-                                            egui::TextureOptions::LINEAR,
-                                        );
-                                        self.thumb_cache.insert(file.id.clone(), tex);
-                                    }
+                                // Only load tiny pre-generated 160x160 JPEG thumbnails (never huge .bin files
+                                // on the UI thread), amortized to <= 4 per frame for smooth 60 FPS scrolling.
+                                if cat == "Photos"
+                                    && !self.thumb_cache.contains_key(&file.id)
+                                    && thumbs_loaded_this_frame < MAX_THUMBS_PER_FRAME
+                                    && thumb_jpg.exists()
+                                    && let Ok(bytes) = std::fs::read(&thumb_jpg)
+                                    && let Ok(img) = image::load_from_memory(&bytes)
+                                {
+                                    let thumb = img.to_rgba8();
+                                    let sz = [thumb.width() as usize, thumb.height() as usize];
+                                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                        sz,
+                                        thumb.as_raw(),
+                                    );
+                                    let tex = ctx_clone.load_texture(
+                                        format!("thumb_{}", file.id),
+                                        ci,
+                                        egui::TextureOptions::LINEAR,
+                                    );
+                                    self.thumb_cache.insert(file.id.clone(), tex);
+                                    thumbs_loaded_this_frame += 1;
                                 }
                                 ui.group(|ui| {
                                     ui.set_width(156.0);
@@ -2217,8 +2240,8 @@ impl Tele2DriveApp {
                                 if let Ok(mut guard) = self.unlocked_master_key.write() {
                                     *guard = Some(key);
                                 }
-                                self.enc_password_input.clear();
-                                self.enc_confirm_input.clear();
+                                self.enc_password_input.zeroize();
+                                self.enc_confirm_input.zeroize();
                                 self.save_config();
                                 self.set_ok("AES-256-CTR encryption initialized & unlocked. Save your Recovery Key below!");
                             }
@@ -2284,8 +2307,8 @@ impl Tele2DriveApp {
                                     if let Ok(mut guard) = self.unlocked_master_key.write() {
                                         *guard = Some(mk);
                                     }
-                                    self.recovery_key_input.clear();
-                                    self.recovery_new_pass_input.clear();
+                                    self.recovery_key_input.zeroize();
+                                    self.recovery_new_pass_input.zeroize();
                                     self.save_config();
                                     self.set_ok("Master Key recovered and re-encrypted with your new password!");
                                 }
@@ -2304,7 +2327,7 @@ impl Tele2DriveApp {
                         if let Ok(mut guard) = self.unlocked_master_key.write() {
                             *guard = None;
                         }
-                        self.recovery_key_display = None;
+                        self.zeroize_sensitive_inputs();
                         self.worker.send(WorkerCommand::SetMasterKey {
                             master_key: None,
                             encryption_enabled: self.config.encryption_enabled,
@@ -2352,6 +2375,9 @@ impl Tele2DriveApp {
                             }
                         }
                         if ui.small_button("Hide").clicked() {
+                            if let Some(ref mut rk) = self.recovery_key_display {
+                                rk.zeroize();
+                            }
                             self.recovery_key_display = None;
                         }
                     });
@@ -2435,8 +2461,8 @@ impl eframe::App for Tele2DriveApp {
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let subtitle = match self.mounter.state() {
-            MountState::Mounted { drive_letter } => format!("v0.6.0 · Mounted {drive_letter}"),
-            _ => "v0.6.0 · Native Rust Cloud Drive".to_string(),
+            MountState::Mounted { drive_letter } => format!("v0.6.1 · Mounted {drive_letter}"),
+            _ => "v0.6.1 · Native Rust Cloud Drive".to_string(),
         };
         theme::render_custom_titlebar(ctx, p, &subtitle);
 
@@ -2699,21 +2725,19 @@ fn format_bytes(bytes: u64) -> String {
 fn main() -> eframe::Result<()> {
     tracing_subscriber::fmt::init();
 
-    // Handle Windows Explorer right-click "--upload <path>" handoff
+    // Handle Windows Explorer right-click "--upload <path>" handoff via race-free atomic drop files
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--upload")
         && let Some(target_path) = args.get(pos + 1)
     {
         let data_dir = AppConfig::default_data_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let _ = std::fs::create_dir_all(&data_dir);
-        let inbox_path = data_dir.join("upload_inbox.txt");
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&inbox_path)
-        {
-            use std::io::Write;
-            let _ = writeln!(f, "{target_path}");
+        let inbox_dir = data_dir.join("inbox");
+        let _ = std::fs::create_dir_all(&inbox_dir);
+        let id = Uuid::new_v4();
+        let tmp_file = inbox_dir.join(format!("{id}.tmp"));
+        let final_file = inbox_dir.join(format!("{id}.path"));
+        if std::fs::write(&tmp_file, target_path).is_ok() {
+            let _ = std::fs::rename(&tmp_file, &final_file);
         }
         // If another Tele2Drive-rs instance is already alive (heartbeat within 5s), exit immediately
         let hb_path = data_dir.join("instance.alive");
