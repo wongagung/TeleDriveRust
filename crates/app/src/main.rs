@@ -615,7 +615,7 @@ impl Tele2DriveApp {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new("GramDrive").size(16.0).strong());
                         ui.label(
-                            egui::RichText::new("v0.7.0 · Cloud Drive")
+                            egui::RichText::new("v0.7.1 · Cloud Drive")
                                 .size(11.0)
                                 .color(p.fg_muted),
                         );
@@ -2461,8 +2461,8 @@ impl eframe::App for Tele2DriveApp {
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let subtitle = match self.mounter.state() {
-            MountState::Mounted { drive_letter } => format!("v0.7.0 · Mounted {drive_letter}"),
-            _ => "v0.7.0 · Unlimited Cloud Drive".to_string(),
+            MountState::Mounted { drive_letter } => format!("v0.7.1 · Mounted {drive_letter}"),
+            _ => "v0.7.1 · Unlimited Cloud Drive".to_string(),
         };
         theme::render_custom_titlebar(ctx, p, &subtitle);
 
