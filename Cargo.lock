@@ -4428,7 +4428,7 @@ checksum = "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
 
 [[package]]
 name = "tele2drive-app"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "anyhow",
  "eframe",
@@ -4454,7 +4454,7 @@ dependencies = [
 
 [[package]]
 name = "tele2drive-core"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -4485,7 +4485,7 @@ dependencies = [
 
 [[package]]
 name = "tele2drive-mount"
-version = "0.7.1"
+version = "0.7.2"
 dependencies = [
  "chrono",
  "tele2drive-core",

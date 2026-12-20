@@ -362,7 +362,12 @@ pub fn status_banner(ui: &mut egui::Ui, p: Palette, is_ok: bool, msg: &str) -> b
 }
 
 /// Custom frameless window titlebar (drag to move, double-click maximize, custom min/max/close).
-pub fn render_custom_titlebar(ctx: &egui::Context, p: Palette, status_subtitle: &str) {
+pub fn render_custom_titlebar(
+    ctx: &egui::Context,
+    p: Palette,
+    status_subtitle: &str,
+    brand_icon: Option<&egui::TextureHandle>,
+) {
     let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
     let bar_frame = egui::Frame::new()
@@ -393,17 +398,21 @@ pub fn render_custom_titlebar(ctx: &egui::Context, p: Palette, status_subtitle: 
             }
 
             ui.horizontal_centered(|ui| {
-                // Brand emblem + title
-                let (emblem, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                ui.painter().rect_filled(emblem, 5.0, p.primary);
-                ui.painter().text(
-                    emblem.center(),
-                    egui::Align2::CENTER_CENTER,
-                    "G",
-                    FontId::proportional(12.0),
-                    p.on_primary,
-                );
-                ui.add_space(2.0);
+                // Brand icon + title
+                if let Some(tex) = brand_icon {
+                    ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(20.0)));
+                } else {
+                    let (emblem, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                    ui.painter().rect_filled(emblem, 5.0, p.primary);
+                    ui.painter().text(
+                        emblem.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "G",
+                        FontId::proportional(12.0),
+                        p.on_primary,
+                    );
+                }
+                ui.add_space(3.0);
                 ui.label(egui::RichText::new("GramDrive").size(13.0).strong().color(p.fg));
                 ui.label(
                     egui::RichText::new(format!("· {status_subtitle}"))

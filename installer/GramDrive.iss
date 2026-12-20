@@ -1,5 +1,5 @@
 #define MyAppName "GramDrive"
-#define MyAppVersion "0.7.1"
+#define MyAppVersion "0.7.2"
 #define MyAppPublisher "Rama Satria Wibawa"
 #define MyAppURL "https://github.com/wongagung/TeleDriveRust"
 #define MyAppExeName "GramDrive.exe"

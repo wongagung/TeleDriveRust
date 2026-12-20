@@ -130,6 +130,7 @@ struct Tele2DriveApp {
     unlocked_master_key: Arc<RwLock<Option<MasterKey>>>,
     show_trash: bool,
     grid_view: bool,
+    brand_icon: Option<egui::TextureHandle>,
     thumb_cache: std::collections::HashMap<String, egui::TextureHandle>,
 
     // Watch folders
@@ -270,6 +271,15 @@ impl Tele2DriveApp {
             }
         }
 
+        let brand_icon = image::load_from_memory(include_bytes!("../../../assets/icon.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.resize_exact(64, 64, image::imageops::FilterType::Lanczos3).to_rgba8();
+                let ci = egui::ColorImage::from_rgba_unmultiplied([64, 64], rgba.as_raw());
+                cc.egui_ctx
+                    .load_texture("gramdrive_brand_icon", ci, egui::TextureOptions::LINEAR)
+            });
+
         Self {
             tab: NavTab::Drive,
             data_dir,
@@ -282,6 +292,7 @@ impl Tele2DriveApp {
             unlocked_master_key,
             show_trash: false,
             grid_view: false,
+            brand_icon,
             thumb_cache: std::collections::HashMap::new(),
             folder_watcher,
             watch_rx,
@@ -601,21 +612,26 @@ impl Tele2DriveApp {
             .show(ctx, |ui| {
                 // Brand header
                 ui.horizontal(|ui| {
-                    let (badge_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                    ui.painter().rect_filled(badge_rect, 7.0, p.primary);
-                    ui.painter().text(
-                        badge_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "G",
-                        egui::FontId::proportional(15.0),
-                        p.on_primary,
-                    );
+                    if let Some(tex) = &self.brand_icon {
+                        ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(30.0, 30.0)));
+                    } else {
+                        let (badge_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                        ui.painter().rect_filled(badge_rect, 7.0, p.primary);
+                        ui.painter().text(
+                            badge_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "G",
+                            egui::FontId::proportional(15.0),
+                            p.on_primary,
+                        );
+                    }
+                    ui.add_space(2.0);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new("GramDrive").size(16.0).strong());
                         ui.label(
-                            egui::RichText::new("v0.7.1 · Cloud Drive")
+                            egui::RichText::new("v0.7.2 · Cloud Drive")
                                 .size(11.0)
                                 .color(p.fg_muted),
                         );
@@ -2461,10 +2477,10 @@ impl eframe::App for Tele2DriveApp {
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let subtitle = match self.mounter.state() {
-            MountState::Mounted { drive_letter } => format!("v0.7.1 · Mounted {drive_letter}"),
-            _ => "v0.7.1 · Unlimited Cloud Drive".to_string(),
+            MountState::Mounted { drive_letter } => format!("v0.7.2 · Mounted {drive_letter}"),
+            _ => "v0.7.2 · Unlimited Cloud Drive".to_string(),
         };
-        theme::render_custom_titlebar(ctx, p, &subtitle);
+        theme::render_custom_titlebar(ctx, p, &subtitle, self.brand_icon.as_ref());
 
         self.render_sidebar(ctx, p);
 
