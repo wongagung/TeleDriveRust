@@ -193,7 +193,8 @@ impl Tele2DriveApp {
         let folder_watcher = FolderWatcher::start(&config.watch_folders, watch_tx.clone()).ok();
 
         let allow_exit = Arc::new(AtomicBool::new(false));
-        let tray_icon = setup_system_tray(cc.egui_ctx.clone(), Arc::clone(&allow_exit));
+        let hwnd = extract_win32_hwnd(cc);
+        let tray_icon = setup_system_tray(cc.egui_ctx.clone(), Arc::clone(&allow_exit), hwnd);
         let unlocked_master_key = Arc::new(RwLock::new(None));
 
         let mut mounter = DriveMounter::new();
@@ -2097,8 +2098,8 @@ impl eframe::App for Tele2DriveApp {
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let subtitle = match self.mounter.state() {
-            MountState::Mounted { drive_letter } => format!("v0.4.0 · Mounted {drive_letter}"),
-            _ => "v0.4.0 · Native Rust Cloud Drive".to_string(),
+            MountState::Mounted { drive_letter } => format!("v0.4.1 · Mounted {drive_letter}"),
+            _ => "v0.4.1 · Native Rust Cloud Drive".to_string(),
         };
         theme::render_custom_titlebar(ctx, p, &subtitle);
 
@@ -2170,10 +2171,64 @@ impl eframe::App for Tele2DriveApp {
     }
 }
 
-fn setup_system_tray(ctx: egui::Context, allow_exit: Arc<AtomicBool>) -> Option<TrayIcon> {
+fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
+    #[cfg(target_os = "windows")]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if let Ok(handle) = cc.window_handle()
+            && let RawWindowHandle::Win32(win32) = handle.as_raw()
+        {
+            return win32.hwnd.get();
+        }
+    }
+    let _ = cc;
+    0
+}
+
+fn restore_native_window(hwnd: isize, ctx: &egui::Context) {
+    #[cfg(target_os = "windows")]
+    if hwnd != 0 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+        };
+        unsafe {
+            let h = hwnd as *mut std::ffi::c_void;
+            ShowWindow(h, SW_SHOW);
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+        }
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    ctx.request_repaint();
+}
+
+fn close_native_window(hwnd: isize, ctx: &egui::Context) {
+    #[cfg(target_os = "windows")]
+    if hwnd != 0 {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, SW_SHOW, ShowWindow, WM_CLOSE,
+        };
+        unsafe {
+            let h = hwnd as *mut std::ffi::c_void;
+            ShowWindow(h, SW_SHOW);
+            PostMessageW(h, WM_CLOSE, 0, 0);
+        }
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    ctx.request_repaint();
+}
+
+fn setup_system_tray(
+    ctx: egui::Context,
+    allow_exit: Arc<AtomicBool>,
+    hwnd: isize,
+) -> Option<TrayIcon> {
     let menu = Menu::new();
     let open_item = MenuItem::with_id(MenuId::new("open"), "Open Tele2Drive-rs", true, None);
-    let quit_item = MenuItem::with_id(MenuId::new("quit"), "Quit (Unmount & Exit)", true, None);
+    let quit_item = MenuItem::with_id(MenuId::new("quit"), "Quit (Unmount && Exit)", true, None);
     let _ = menu.append(&open_item);
     let _ = menu.append(&quit_item);
 
@@ -2199,15 +2254,10 @@ fn setup_system_tray(ctx: egui::Context, allow_exit: Arc<AtomicBool>) -> Option<
         loop {
             if let Ok(ev) = menu_rx.try_recv() {
                 if ev.id == open_id {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx.request_repaint();
+                    restore_native_window(hwnd, &ctx);
                 } else if ev.id == quit_id {
                     allow_exit.store(true, Ordering::SeqCst);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                    ctx.request_repaint();
+                    close_native_window(hwnd, &ctx);
                     break;
                 }
             }
@@ -2223,13 +2273,10 @@ fn setup_system_tray(ctx: egui::Context, allow_exit: Arc<AtomicBool>) -> Option<
                         ..
                     }
                 ) {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    ctx.request_repaint();
+                    restore_native_window(hwnd, &ctx);
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(80));
+            std::thread::sleep(std::time::Duration::from_millis(60));
         }
     });
 
