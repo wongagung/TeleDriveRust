@@ -7,8 +7,9 @@ use tele2drive_core::telegram::TelegramClient;
 use tele2drive_core::{
     AuthState, DialogSummary, IndexStore, MergeReport, QrLoginStatus, TelegramCredentials,
     TransferDirection, TransferQueue, TransferStatus, UpdateInfo, check_github_update,
-    compress_file_zstd, decompress_file_zstd, enforce_cache_limit, generate_thumbnail,
-    is_thumbnail_image, normalize_phone_number, should_compress, thumbnail_path,
+    clean_orphan_cache, compress_file_zstd, decompress_file_zstd, download_installer_update,
+    enforce_cache_limit, generate_thumbnail, is_thumbnail_image, normalize_phone_number,
+    should_compress, thumbnail_path,
 };
 use tokio::sync::mpsc;
 
@@ -96,6 +97,16 @@ pub enum WorkerCommand {
         repo: String,
         current_version: String,
     },
+    DownloadAndInstallUpdate {
+        installer_url: String,
+        installer_name: String,
+    },
+    CleanOrphanCache {
+        cache_dir: PathBuf,
+    },
+    VerifyCloudIntegrity {
+        channel_title: String,
+    },
     ConfigureMaintenance {
         channel_title: String,
         sync_interval_mins: u32,
@@ -143,6 +154,10 @@ pub enum WorkerEvent {
     StatusOk(String),
     StatusErr(String),
     SyncMerged(MergeReport),
+    CloudIntegrityChecked {
+        checked: usize,
+        missing: Vec<(String, String)>,
+    },
 }
 
 pub struct BackgroundWorker {
@@ -1127,6 +1142,82 @@ impl BackgroundWorker {
                                 && info.is_newer
                             {
                                 let _ = evt_tx.send(WorkerEvent::UpdateAvailable(info));
+                            }
+                        }
+
+                        WorkerCommand::DownloadAndInstallUpdate {
+                            installer_url,
+                            installer_name,
+                        } => {
+                            let dest_dir = std::env::temp_dir().join("gramdrive_updates");
+                            match download_installer_update(
+                                &installer_url,
+                                &installer_name,
+                                &dest_dir,
+                            )
+                            .await
+                            {
+                                Ok(exe_path) => {
+                                    #[cfg(target_os = "windows")]
+                                    {
+                                        let _ = std::process::Command::new(&exe_path).spawn();
+                                    }
+                                    let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
+                                        "Update downloaded ({}) — installer launched!",
+                                        exe_path.display()
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::StatusErr(format!(
+                                        "Update download failed: {e}"
+                                    )));
+                                }
+                            }
+                        }
+
+                        WorkerCommand::CleanOrphanCache { cache_dir } => {
+                            let active = store
+                                .lock()
+                                .ok()
+                                .and_then(|s| s.list_active_file_ids().ok())
+                                .unwrap_or_default();
+                            match clean_orphan_cache(&cache_dir, &active) {
+                                Ok(rep) => {
+                                    let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
+                                        "Orphan cache cleaned: {} files removed, {} KB freed.",
+                                        rep.files_removed,
+                                        rep.bytes_freed / 1024
+                                    )));
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::StatusErr(e.to_string()));
+                                }
+                            }
+                        }
+
+                        WorkerCommand::VerifyCloudIntegrity { channel_title } => {
+                            let Some(c) = client.as_mut() else {
+                                let _ = evt_tx.send(WorkerEvent::StatusErr(
+                                    "Connect to Telegram before verifying cloud integrity.".into(),
+                                ));
+                                continue;
+                            };
+                            let sample = store
+                                .lock()
+                                .ok()
+                                .and_then(|s| s.list_file_parts_sample(200).ok())
+                                .unwrap_or_default();
+                            let checked = sample.len();
+                            match c.verify_cloud_integrity(&channel_title, &sample).await {
+                                Ok(missing) => {
+                                    let _ = evt_tx.send(WorkerEvent::CloudIntegrityChecked {
+                                        checked,
+                                        missing,
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::StatusErr(e.to_string()));
+                                }
                             }
                         }
 

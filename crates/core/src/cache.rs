@@ -117,6 +117,66 @@ pub fn generate_thumbnail(src_path: &Path, cache_dir: &Path, file_id: &str) -> R
     Ok(dst)
 }
 
+/// Remove orphan cache files (`.tmp` remnants and `.bin`/thumbnail files whose `file_id`
+/// is no longer present in `active_file_ids`).
+pub fn clean_orphan_cache(
+    cache_dir: &Path,
+    active_file_ids: &HashSet<String>,
+) -> Result<CacheCleanReport> {
+    if !cache_dir.exists() {
+        return Ok(CacheCleanReport::default());
+    }
+    let mut removed = 0usize;
+    let mut freed = 0u64;
+
+    for entry in fs::read_dir(cache_dir)?.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let is_orphan = match ext {
+            "tmp" => true,
+            "bin" => path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(|id| !active_file_ids.contains(id))
+                .unwrap_or(false),
+            _ => false,
+        };
+        if is_orphan {
+            let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+                freed += sz;
+            }
+        }
+    }
+
+    let thumbs_dir = cache_dir.join("thumbs");
+    if thumbs_dir.is_dir() {
+        for entry in fs::read_dir(&thumbs_dir)?.flatten() {
+            let path = entry.path();
+            if path.is_file()
+                && let Some(id) = path.file_stem().and_then(|s| s.to_str())
+                && !active_file_ids.contains(id)
+            {
+                let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(&path).is_ok() {
+                    removed += 1;
+                    freed += sz;
+                }
+            }
+        }
+    }
+
+    Ok(CacheCleanReport {
+        files_removed: removed,
+        bytes_freed: freed,
+        bytes_remaining: 0,
+    })
+}
+
 /// Classify a filename into a clean media/storage category.
 pub fn classify_filename(name: &str) -> &'static str {
     let ext = Path::new(name)

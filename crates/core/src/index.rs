@@ -982,6 +982,83 @@ impl IndexStore {
         )?;
         Ok(())
     }
+
+    /// Return the set of all active (non-deleted) file IDs in the database (for orphan cache cleanup).
+    pub fn list_active_file_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM files WHERE deleted_at IS NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for r in rows {
+            out.insert(r?);
+        }
+        Ok(out)
+    }
+
+    /// Find groups of active files sharing an identical non-empty SHA-256 hash (`COUNT > 1`).
+    pub fn find_duplicate_groups(&self) -> Result<Vec<(String, Vec<FileRecord>)>> {
+        let mut dup_hashes = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT sha256 FROM files
+                 WHERE deleted_at IS NULL AND sha256 IS NOT NULL AND sha256 != ''
+                 GROUP BY sha256
+                 HAVING COUNT(*) > 1
+                 ORDER BY SUM(size) DESC
+                 LIMIT 50",
+            )?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                dup_hashes.push(r?);
+            }
+        }
+
+        let mut groups = Vec::new();
+        for sha in dup_hashes {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, folder_id, name, size, sha256, mime_type, encrypted, encryption_nonce_hex,
+                        created_at, updated_at, deleted_at, pinned_offline, compressed
+                 FROM files
+                 WHERE deleted_at IS NULL AND sha256 = ?1
+                 ORDER BY created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![&sha], row_to_file)?;
+            let mut files = Vec::new();
+            for r in rows {
+                files.push(r?);
+            }
+            if files.len() > 1 {
+                groups.push((sha, files));
+            }
+        }
+        Ok(groups)
+    }
+
+    /// Sample up to `limit` active file parts for Cloud Integrity verification against Telegram.
+    pub fn list_file_parts_sample(&self, limit: usize) -> Result<Vec<(String, String, i64, i32)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.name, p.telegram_channel_id, p.telegram_message_id
+             FROM files f
+             JOIN file_parts p ON p.file_id = f.id
+             WHERE f.deleted_at IS NULL AND p.part_index = 0
+             ORDER BY f.updated_at DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i32>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
 }
 
 pub fn split_virtual_path(path: &str) -> Vec<&str> {

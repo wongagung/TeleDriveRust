@@ -1808,6 +1808,52 @@ mod live {
             Ok(Some(snap))
         }
 
+        /// Verify that a batch of `(file_id, file_name, channel_id, message_id)` records still
+        /// exist in Telegram. Returns the list of `(file_id, file_name)` entries whose Telegram
+        /// messages are missing/deleted.
+        pub async fn verify_cloud_integrity(
+            &mut self,
+            channel_title: &str,
+            items: &[(String, String, i64, i32)],
+        ) -> Result<Vec<(String, String)>> {
+            let mut by_channel: HashMap<i64, Vec<(String, String, i32)>> = HashMap::new();
+            for (fid, fname, cid, mid) in items {
+                by_channel
+                    .entry(*cid)
+                    .or_default()
+                    .push((fid.clone(), fname.clone(), *mid));
+            }
+
+            let mut missing = Vec::new();
+            for (cid, entries) in by_channel {
+                let chat = match self.resolve_chat_for_part(cid, channel_title).await {
+                    Ok(c) => c,
+                    Err(_) => {
+                        for (fid, fname, _) in entries {
+                            missing.push((fid, fname));
+                        }
+                        continue;
+                    }
+                };
+                for chunk in entries.chunks(100) {
+                    let ids: Vec<i32> = chunk.iter().map(|(_, _, mid)| *mid).collect();
+                    let msgs = self
+                        .client
+                        .get_messages_by_id(chat, &ids)
+                        .await
+                        .map_err(|e| CoreError::Telegram(format!("verify_cloud_integrity: {e}")))?;
+                    for (idx, msg_opt) in msgs.into_iter().enumerate() {
+                        if msg_opt.is_none()
+                            && let Some((fid, fname, _)) = chunk.get(idx)
+                        {
+                            missing.push((fid.clone(), fname.clone()));
+                        }
+                    }
+                }
+            }
+            Ok(missing)
+        }
+
         pub fn raw_client(&self) -> &Client {
             &self.client
         }

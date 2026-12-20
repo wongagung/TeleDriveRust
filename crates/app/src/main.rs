@@ -1,7 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod i18n;
+mod streaming;
 mod theme;
+mod tray;
+mod ui_helpers;
 mod worker;
 
 use std::path::{Path, PathBuf};
@@ -9,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, mpsc as std_mpsc};
 
 use eframe::egui;
+use streaming::{LocalStreamServer, open_stream_url};
 use tele2drive_core::autostart::{
     is_explorer_context_menu_enabled, is_windows_autostart_enabled, set_explorer_context_menu,
     set_windows_autostart,
@@ -18,15 +22,17 @@ use tele2drive_core::crypto::{
 };
 use tele2drive_core::{
     AccountProfile, AppConfig, AppLanguage, AuthState, CoreError, DialogSummary, DirEntry,
-    FolderWatcher, IndexStore, TransferDirection, TransferQueue, TransferStatus, UpdateInfo,
-    WatchFileEvent, WatchFolderConfig, normalize_phone_number, thumbnail_path,
+    FileRecord, FolderWatcher, IndexStore, ShareBundle, TransferDirection, TransferQueue,
+    TransferStatus, UpdateInfo, WatchFileEvent, WatchFolderConfig, export_share_bundle,
+    import_share_bundle, normalize_phone_number, thumbnail_path,
 };
 use tele2drive_mount::{
     CloudVfsHooks, DriveMounter, MountState, SqliteVfsBackend, is_winfsp_installed,
 };
 use theme::{NavIcon, Palette};
-use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
-use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray::{extract_win32_hwnd, setup_system_tray};
+use tray_icon::TrayIcon;
+use ui_helpers::{category_color, clean_display_name, format_bytes, render_qr_code};
 use uuid::Uuid;
 use worker::{BackgroundWorker, WorkerCommand, WorkerEvent};
 use zeroize::Zeroize;
@@ -138,10 +144,16 @@ struct Tele2DriveApp {
     watch_rx: std_mpsc::Receiver<WatchFileEvent>,
     watch_tx: std_mpsc::Sender<WatchFileEvent>,
 
-    // Preview & File Versioning
+    // Preview, File Versioning, Streaming, Health & Share
+    stream_server: Option<LocalStreamServer>,
     preview: Option<PreviewContent>,
     versions_file: Option<(String, String)>,
     dialogs_picker: Option<Vec<DialogSummary>>,
+    duplicate_groups: Option<Vec<(String, Vec<FileRecord>)>>,
+    cloud_integrity_result: Option<(usize, Vec<(String, String)>)>,
+    share_export_file: Option<(String, String)>,
+    share_import_path: Option<PathBuf>,
+    share_password_input: String,
     active_bots_count: usize,
     available_update: Option<UpdateInfo>,
 
@@ -280,6 +292,14 @@ impl Tele2DriveApp {
                     .load_texture("gramdrive_brand_icon", ci, egui::TextureOptions::LINEAR)
             });
 
+        let stream_server = LocalStreamServer::start(
+            Arc::clone(&store),
+            data_dir.join("cache"),
+            worker.sender_clone(),
+            Arc::clone(&unlocked_master_key),
+            config.channel_title.clone(),
+        );
+
         Self {
             tab: NavTab::Drive,
             data_dir,
@@ -297,9 +317,15 @@ impl Tele2DriveApp {
             folder_watcher,
             watch_rx,
             watch_tx,
+            stream_server,
             preview: None,
             versions_file: None,
             dialogs_picker: None,
+            duplicate_groups: None,
+            cloud_integrity_result: None,
+            share_export_file: None,
+            share_import_path: None,
+            share_password_input: String::new(),
             active_bots_count: 0,
             available_update: None,
             api_id_input,
@@ -375,6 +401,19 @@ impl Tele2DriveApp {
                     "Synced from Telegram: {} folders, {} files merged.",
                     r.folders_merged, r.files_merged
                 )),
+                WorkerEvent::CloudIntegrityChecked { checked, missing } => {
+                    if missing.is_empty() {
+                        self.set_ok(format!(
+                            "Cloud Integrity OK: all {checked} checked files are intact in Telegram!"
+                        ));
+                    } else {
+                        self.set_err(format!(
+                            "Cloud Integrity: {} of {checked} files are missing in Telegram.",
+                            missing.len()
+                        ));
+                    }
+                    self.cloud_integrity_result = Some((checked, missing));
+                }
             }
         }
 
@@ -460,6 +499,7 @@ impl Tele2DriveApp {
         self.recovery_new_pass_input.zeroize();
         self.enc_password_input.zeroize();
         self.enc_confirm_input.zeroize();
+        self.share_password_input.zeroize();
     }
 
     fn ensure_remote_folder(&self, name: &str) -> String {
@@ -631,7 +671,7 @@ impl Tele2DriveApp {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new("GramDrive").size(16.0).strong());
                         ui.label(
-                            egui::RichText::new("v0.7.2 · Cloud Drive")
+                            egui::RichText::new("v0.8.0 · Cloud Drive")
                                 .size(11.0)
                                 .color(p.fg_muted),
                         );
@@ -1051,6 +1091,112 @@ impl Tele2DriveApp {
         }
 
         ui.add_space(10.0);
+        theme::card_frame(p).show(ui, |ui| {
+            ui.set_width((content_w - 30.0).max(260.0));
+            ui.label(egui::RichText::new("Storage Health & Duplicate Cleaner").strong());
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Scan Duplicates (SHA-256)").clicked() {
+                    match self.store.lock().ok().and_then(|st| st.find_duplicate_groups().ok()) {
+                        Some(groups) => {
+                            let n = groups.len();
+                            self.duplicate_groups = Some(groups);
+                            if n == 0 {
+                                self.set_ok("No duplicate files found in your drive!");
+                            } else {
+                                self.set_ok(format!("Found {n} duplicate file group(s)."));
+                            }
+                        }
+                        None => self.set_err("Failed to scan duplicates."),
+                    }
+                }
+                if ui.button("Clean Orphan Cache").clicked() {
+                    self.worker.send(WorkerCommand::CleanOrphanCache {
+                        cache_dir: self.data_dir.join("cache"),
+                    });
+                    self.set_ok("Scanning & removing orphan cache files...");
+                }
+                if ui.button("Verify Cloud Integrity").clicked() {
+                    self.worker.send(WorkerCommand::VerifyCloudIntegrity {
+                        channel_title: self.config.channel_title.clone(),
+                    });
+                    self.set_ok("Verifying cloud messages in Telegram...");
+                }
+            });
+
+            if let Some(groups) = self.duplicate_groups.clone() {
+                ui.add_space(6.0);
+                ui.separator();
+                if groups.is_empty() {
+                    ui.label(egui::RichText::new("Tidak ada file duplikat.").small().color(p.success));
+                } else {
+                    let mut trash_dup_id: Option<String> = None;
+                    egui::ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                        for (sha, files) in &groups {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "SHA {}... ({} copies · {} each)",
+                                    &sha[..sha.len().min(10)],
+                                    files.len(),
+                                    format_bytes(files[0].size)
+                                ))
+                                .small()
+                                .strong(),
+                            );
+                            for (idx, f) in files.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    ui.add_space(10.0);
+                                    ui.label(egui::RichText::new(&f.name).small());
+                                    if idx == 0 {
+                                        ui.label(
+                                            egui::RichText::new("(Original)")
+                                                .small()
+                                                .color(p.success),
+                                        );
+                                    } else if ui.small_button("Move to Trash").clicked() {
+                                        trash_dup_id = Some(f.id.clone());
+                                    }
+                                });
+                            }
+                        }
+                    });
+                    if let Some(fid) = trash_dup_id {
+                        if let Ok(st) = self.store.lock() {
+                            let _ = st.soft_delete_file(&fid);
+                            self.duplicate_groups = st.find_duplicate_groups().ok();
+                        }
+                        self.set_ok("Duplicate moved to Trash.");
+                    }
+                }
+            }
+
+            if let Some((checked, missing)) = self.cloud_integrity_result.clone() {
+                ui.add_space(6.0);
+                if missing.is_empty() {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Cloud Integrity: {checked}/{checked} files verified intact."
+                        ))
+                        .small()
+                        .color(p.success),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Cloud Integrity Warning: {} missing of {checked} checked:",
+                            missing.len()
+                        ))
+                        .small()
+                        .color(p.danger),
+                    );
+                    for (_fid, fname) in missing.iter().take(10) {
+                        ui.label(egui::RichText::new(format!("  • {fname}")).small().weak());
+                    }
+                }
+            }
+        });
+
+        ui.add_space(10.0);
         ui.label(
             egui::RichText::new(format!("Local data directory: {}", self.data_dir.display()))
                 .small()
@@ -1076,6 +1222,15 @@ impl Tele2DriveApp {
                     if ui.button(view_lbl).clicked() {
                         self.grid_view = !self.grid_view;
                     }
+                    if ui.button("Import .gdshare").clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("GramDrive Share", &["gdshare"])
+                            .pick_file()
+                    {
+                        self.share_import_path = Some(path);
+                        self.share_export_file = None;
+                        self.share_password_input.zeroize();
+                    }
                     if ui.button("Upload Folder...").clicked()
                         && let Some(dir) = rfd::FileDialog::new().pick_folder()
                     {
@@ -1097,6 +1252,144 @@ impl Tele2DriveApp {
             });
         });
         ui.add_space(6.0);
+
+        // Share Export (.gdshare) Modal Panel
+        if let Some((share_fid, share_fname)) = self.share_export_file.clone() {
+            ui.group(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(format!("Export .gdshare Pointer: {share_fname}")).strong(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Share Password:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.share_password_input)
+                            .password(true)
+                            .hint_text("Password to protect .gdshare"),
+                    );
+                    if ui.button("Save .gdshare").clicked() {
+                        let pass = self.share_password_input.clone();
+                        let bundle_res = self.store.lock().ok().and_then(|st| {
+                            let rec = st.get_file(&share_fid).ok()?;
+                            let parts = st.get_file_parts(&share_fid).ok()?;
+                            let tuples = parts
+                                .into_iter()
+                                .map(|p| {
+                                    (
+                                        p.part_index,
+                                        p.offset,
+                                        p.size,
+                                        p.telegram_channel_id,
+                                        p.telegram_message_id,
+                                    )
+                                })
+                                .collect();
+                            Some(ShareBundle {
+                                version: 1,
+                                file_name: rec.name,
+                                size: rec.size,
+                                sha256: rec.sha256,
+                                mime_type: rec.mime_type,
+                                compressed: rec.compressed,
+                                encrypted: rec.encrypted,
+                                encryption_nonce_hex: rec.encryption_nonce_hex,
+                                parts: tuples,
+                            })
+                        });
+                        if let Some(bundle) = bundle_res {
+                            match export_share_bundle(&bundle, &pass) {
+                                Ok(bytes) => {
+                                    if let Some(dest) = rfd::FileDialog::new()
+                                        .set_file_name(format!("{share_fname}.gdshare"))
+                                        .save_file()
+                                    {
+                                        match std::fs::write(&dest, bytes) {
+                                            Ok(()) => {
+                                                self.set_ok("Exported encrypted .gdshare file!");
+                                                self.share_export_file = None;
+                                                self.share_password_input.zeroize();
+                                            }
+                                            Err(e) => self.set_err(e.to_string()),
+                                        }
+                                    }
+                                }
+                                Err(e) => self.set_err(e.to_string()),
+                            }
+                        }
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        self.share_export_file = None;
+                        self.share_password_input.zeroize();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+
+        // Share Import (.gdshare) Modal Panel
+        if let Some(import_path) = self.share_import_path.clone() {
+            ui.group(|ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Import .gdshare: {}",
+                        import_path.file_name().unwrap_or_default().to_string_lossy()
+                    ))
+                    .strong(),
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Share Password:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.share_password_input)
+                            .password(true)
+                            .hint_text("Enter password from sender"),
+                    );
+                    if ui.button("Import (0-Byte)").clicked() {
+                        match std::fs::read(&import_path)
+                            .map_err(CoreError::Io)
+                            .and_then(|bytes| import_share_bundle(&bytes, &self.share_password_input))
+                        {
+                            Ok(bundle) => {
+                                let res = self.store.lock().ok().map(|st| {
+                                    let rec = st.upsert_file(
+                                        &self.current_folder_id,
+                                        &bundle.file_name,
+                                        bundle.size,
+                                        bundle.sha256.as_deref(),
+                                        bundle.mime_type.as_deref(),
+                                        bundle.encrypted,
+                                        bundle.encryption_nonce_hex.as_deref(),
+                                        &bundle.parts,
+                                    )?;
+                                    if bundle.compressed {
+                                        let _ = st.set_file_compressed(&rec.id, true);
+                                    }
+                                    Ok::<_, CoreError>(rec)
+                                });
+                                match res {
+                                    Some(Ok(rec)) => {
+                                        self.set_ok(format!(
+                                            "Imported '{}' (0 bytes uploaded)!",
+                                            rec.name
+                                        ));
+                                        self.share_import_path = None;
+                                        self.share_password_input.zeroize();
+                                    }
+                                    Some(Err(e)) => self.set_err(e.to_string()),
+                                    None => self.set_err("Database lock failed"),
+                                }
+                            }
+                            Err(e) => self.set_err(e.to_string()),
+                        }
+                    }
+                    if ui.small_button("Cancel").clicked() {
+                        self.share_import_path = None;
+                        self.share_password_input.zeroize();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
 
         // In-App Preview Panel
         if let Some(preview) = &self.preview {
@@ -1370,6 +1663,8 @@ impl Tele2DriveApp {
         let mut download_req: Option<(String, String, u64, Option<String>)> = None;
         let mut preview_req: Option<(String, String)> = None;
         let mut toggle_pin: Option<(String, bool)> = None;
+        let mut stream_req: Option<String> = None;
+        let mut share_req: Option<(String, String)> = None;
 
         let ctx_clone = ui.ctx().clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1530,6 +1825,16 @@ impl Tele2DriveApp {
                                             self.versions_file =
                                                 Some((file.id.clone(), file.name.clone()));
                                         }
+                                        if ui.small_button("Share").clicked() {
+                                            share_req = Some((file.id.clone(), file.name.clone()));
+                                        }
+                                        let file_cat = tele2drive_core::classify_filename(&file.name);
+                                        if matches!(file_cat, "Videos" | "Music")
+                                            && !file.compressed
+                                            && ui.small_button("Play").clicked()
+                                        {
+                                            stream_req = Some(file.id.clone());
+                                        }
                                         if ui.small_button("Preview").clicked() {
                                             preview_req =
                                                 Some((file.id.clone(), file.name.clone()));
@@ -1599,6 +1904,23 @@ impl Tele2DriveApp {
                 Some(Err(e)) => self.set_err(e.to_string()),
                 None => self.set_err("Database lock failed"),
             }
+        }
+        if let Some(fid) = stream_req {
+            if let Some(srv) = &self.stream_server {
+                srv.update_channel(&self.config.channel_title);
+                let url = srv.stream_url(&fid);
+                match open_stream_url(&url) {
+                    Ok(msg) => self.set_ok(msg),
+                    Err(e) => self.set_err(e),
+                }
+            } else {
+                self.set_err("Local streaming server is not running.");
+            }
+        }
+        if let Some((fid, fname)) = share_req {
+            self.share_export_file = Some((fid, fname));
+            self.share_import_path = None;
+            self.share_password_input.zeroize();
         }
         if let Some((fid, pin)) = toggle_pin {
             let res = self.store.lock().ok().map(|st| st.set_file_pinned(&fid, pin));
@@ -2477,8 +2799,8 @@ impl eframe::App for Tele2DriveApp {
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let subtitle = match self.mounter.state() {
-            MountState::Mounted { drive_letter } => format!("v0.7.2 · Mounted {drive_letter}"),
-            _ => "v0.7.2 · Unlimited Cloud Drive".to_string(),
+            MountState::Mounted { drive_letter } => format!("v0.8.0 · Mounted {drive_letter}"),
+            _ => "v0.8.0 · Unlimited Cloud Drive".to_string(),
         };
         theme::render_custom_titlebar(ctx, p, &subtitle, self.brand_icon.as_ref());
 
@@ -2520,7 +2842,7 @@ impl eframe::App for Tele2DriveApp {
                 if let Some(upd) = self.available_update.clone() {
                     theme::card_frame(p).show(ui, |ui| {
                         ui.set_width((ui.available_width() - 30.0).max(200.0));
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.label(
                                 egui::RichText::new(format!(
                                     "Update tersedia: v{}",
@@ -2529,7 +2851,22 @@ impl eframe::App for Tele2DriveApp {
                                 .strong()
                                 .color(p.primary_hover),
                             );
-                            ui.hyperlink_to("Download Release", upd.html_url);
+                            if let (Some(url), Some(name)) =
+                                (upd.installer_url.clone(), upd.installer_name.clone())
+                                && theme::primary_button(
+                                    ui,
+                                    p,
+                                    &format!("Download & Install v{}", upd.latest_version),
+                                )
+                                .clicked()
+                            {
+                                self.worker.send(WorkerCommand::DownloadAndInstallUpdate {
+                                    installer_url: url,
+                                    installer_name: name,
+                                });
+                                self.set_ok("Downloading latest GramDrive installer...");
+                            }
+                            ui.hyperlink_to("Release Notes", upd.html_url);
                         });
                     });
                     ui.add_space(8.0);
@@ -2547,194 +2884,6 @@ impl eframe::App for Tele2DriveApp {
                         NavTab::Settings => self.render_settings_tab(ui),
                     });
             });
-    }
-}
-
-fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
-    #[cfg(target_os = "windows")]
-    {
-        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if let Ok(handle) = cc.window_handle()
-            && let RawWindowHandle::Win32(win32) = handle.as_raw()
-        {
-            return win32.hwnd.get();
-        }
-    }
-    let _ = cc;
-    0
-}
-
-fn restore_native_window(hwnd: isize, ctx: &egui::Context) {
-    #[cfg(target_os = "windows")]
-    if hwnd != 0 {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
-        };
-        unsafe {
-            let h = hwnd as *mut std::ffi::c_void;
-            ShowWindow(h, SW_SHOW);
-            ShowWindow(h, SW_RESTORE);
-            SetForegroundWindow(h);
-        }
-    }
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    ctx.request_repaint();
-}
-
-fn close_native_window(hwnd: isize, ctx: &egui::Context) {
-    #[cfg(target_os = "windows")]
-    if hwnd != 0 {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            PostMessageW, SW_SHOW, ShowWindow, WM_CLOSE,
-        };
-        unsafe {
-            let h = hwnd as *mut std::ffi::c_void;
-            ShowWindow(h, SW_SHOW);
-            PostMessageW(h, WM_CLOSE, 0, 0);
-        }
-    }
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    ctx.request_repaint();
-}
-
-fn setup_system_tray(
-    ctx: egui::Context,
-    allow_exit: Arc<AtomicBool>,
-    hwnd: isize,
-) -> Option<TrayIcon> {
-    let menu = Menu::new();
-    let open_item = MenuItem::with_id(MenuId::new("open"), "Open GramDrive", true, None);
-    let quit_item = MenuItem::with_id(MenuId::new("quit"), "Quit (Unmount && Exit)", true, None);
-    let _ = menu.append(&open_item);
-    let _ = menu.append(&quit_item);
-
-    let img = image::load_from_memory(include_bytes!("../../../assets/icon.png"))
-        .ok()?
-        .into_rgba8();
-    let (w, h) = img.dimensions();
-    let icon = tray_icon::Icon::from_rgba(img.into_raw(), w, h).ok()?;
-
-    let tray = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
-        .with_tooltip("GramDrive — Running in background")
-        .with_icon(icon)
-        .build()
-        .ok()?;
-
-    let open_id = open_item.id().clone();
-    let quit_id = quit_item.id().clone();
-
-    std::thread::spawn(move || {
-        let menu_rx = MenuEvent::receiver();
-        let tray_rx = TrayIconEvent::receiver();
-        loop {
-            if let Ok(ev) = menu_rx.try_recv() {
-                if ev.id == open_id {
-                    restore_native_window(hwnd, &ctx);
-                } else if ev.id == quit_id {
-                    allow_exit.store(true, Ordering::SeqCst);
-                    close_native_window(hwnd, &ctx);
-                    break;
-                }
-            }
-            if let Ok(ev) = tray_rx.try_recv()
-                && matches!(
-                    ev,
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } | TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    }
-                )
-            {
-                restore_native_window(hwnd, &ctx);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(60));
-        }
-    });
-
-    Some(tray)
-}
-
-fn clean_display_name(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .filter(|&c| {
-            !matches!(
-                c as u32,
-                0x0300..=0x036F
-                    | 0x1AB0..=0x1AFF
-                    | 0x1DC0..=0x1DFF
-                    | 0x20D0..=0x20FF
-                    | 0xFE20..=0xFE2F
-            )
-        })
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        "Telegram User".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn render_qr_code(ui: &mut egui::Ui, data: &str) {
-    let Ok(code) = qrcode::QrCode::new(data.as_bytes()) else {
-        ui.label("Failed to render QR code.");
-        return;
-    };
-    let width = code.width();
-    let quiet = 2usize;
-    let total_modules = width + quiet * 2;
-    let module_px = 5.0f32;
-    let side = total_modules as f32 * module_px;
-
-    let (rect, _resp) = ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(rect, 6.0, egui::Color32::WHITE);
-
-    for y in 0..width {
-        for x in 0..width {
-            if code[(x, y)] == qrcode::Color::Dark {
-                let min = rect.min
-                    + egui::vec2((x + quiet) as f32 * module_px, (y + quiet) as f32 * module_px);
-                let cell = egui::Rect::from_min_size(min, egui::vec2(module_px, module_px));
-                painter.rect_filled(cell, 0.0, egui::Color32::BLACK);
-            }
-        }
-    }
-}
-
-fn category_color(cat: &str) -> egui::Color32 {
-    match cat {
-        "Videos" => egui::Color32::from_rgb(231, 76, 60),
-        "Photos" => egui::Color32::from_rgb(42, 171, 238),
-        "Documents" => egui::Color32::from_rgb(46, 204, 113),
-        "Music" => egui::Color32::from_rgb(155, 89, 182),
-        "Archives" => egui::Color32::from_rgb(241, 196, 15),
-        "Programs" => egui::Color32::from_rgb(230, 126, 34),
-        _ => egui::Color32::from_gray(160),
-    }
-}
-
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut size = bytes as f64;
-    let mut unit = 0;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
-        size /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{size:.2} {}", UNITS[unit])
     }
 }
 
