@@ -33,7 +33,7 @@ pub async fn check_github_update(repo: &str, current_version: &str) -> Result<Op
         "--max-time",
         "8",
         "-H",
-        "User-Agent: Tele2Drive-rs",
+        "User-Agent: GramDrive",
         &url,
     ]);
     #[cfg(target_os = "windows")]

@@ -1,7 +1,8 @@
 use crate::error::{CoreError, Result};
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
-const APP_VALUE_NAME: &str = "Tele2Drive-rs";
+const APP_VALUE_NAME: &str = "GramDrive";
+const LEGACY_APP_VALUE_NAME: &str = "Tele2Drive-rs";
 
 /// Enable or disable automatic launch on Windows startup (current user, no admin required).
 pub fn set_windows_autostart(enabled: bool) -> Result<()> {
@@ -16,6 +17,10 @@ pub fn set_windows_autostart(enabled: bool) -> Result<()> {
         if enabled {
             let exe = std::env::current_exe()?;
             let exe_str = format!("\"{}\"", exe.display());
+            let _ = Command::new(REG_EXE)
+                .args(["delete", RUN_KEY, "/v", LEGACY_APP_VALUE_NAME, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
             let status = Command::new(REG_EXE)
                 .args([
                     "add",
@@ -36,6 +41,10 @@ pub fn set_windows_autostart(enabled: bool) -> Result<()> {
         } else {
             let _ = Command::new(REG_EXE)
                 .args(["delete", RUN_KEY, "/v", APP_VALUE_NAME, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            let _ = Command::new(REG_EXE)
+                .args(["delete", RUN_KEY, "/v", LEGACY_APP_VALUE_NAME, "/f"])
                 .creation_flags(CREATE_NO_WINDOW)
                 .status();
         }
@@ -70,10 +79,12 @@ pub fn is_windows_autostart_enabled() -> bool {
     }
 }
 
-const SHELL_FILE_KEY: &str = r"HKCU\Software\Classes\*\shell\Tele2DriveUpload";
-const SHELL_DIR_KEY: &str = r"HKCU\Software\Classes\Directory\shell\Tele2DriveUpload";
+const SHELL_FILE_KEY: &str = r"HKCU\Software\Classes\*\shell\GramDriveUpload";
+const SHELL_DIR_KEY: &str = r"HKCU\Software\Classes\Directory\shell\GramDriveUpload";
+const LEGACY_SHELL_FILE_KEY: &str = r"HKCU\Software\Classes\*\shell\Tele2DriveUpload";
+const LEGACY_SHELL_DIR_KEY: &str = r"HKCU\Software\Classes\Directory\shell\Tele2DriveUpload";
 
-/// Register or unregister "Upload to Tele2Drive" in Windows Explorer right-click menu
+/// Register or unregister "Upload to GramDrive" in Windows Explorer right-click menu
 /// (current user HKCU, no administrator privileges required).
 pub fn set_explorer_context_menu(enabled: bool) -> Result<()> {
     #[cfg(target_os = "windows")]
@@ -84,6 +95,14 @@ pub fn set_explorer_context_menu(enabled: bool) -> Result<()> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const REG_EXE: &str = r"C:\Windows\System32\reg.exe";
 
+        // Clean up legacy Tele2Drive-rs context menu entries if present
+        for legacy_key in [LEGACY_SHELL_FILE_KEY, LEGACY_SHELL_DIR_KEY] {
+            let _ = Command::new(REG_EXE)
+                .args(["delete", legacy_key, "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+        }
+
         if enabled {
             let exe = std::env::current_exe()?;
             let exe_path = exe.display().to_string();
@@ -93,7 +112,7 @@ pub fn set_explorer_context_menu(enabled: bool) -> Result<()> {
             for base_key in [SHELL_FILE_KEY, SHELL_DIR_KEY] {
                 let cmd_key = format!(r"{base_key}\command");
                 let s1 = Command::new(REG_EXE)
-                    .args(["add", base_key, "/ve", "/t", "REG_SZ", "/d", "Upload to Tele2Drive", "/f"])
+                    .args(["add", base_key, "/ve", "/t", "REG_SZ", "/d", "Upload to GramDrive", "/f"])
                     .creation_flags(CREATE_NO_WINDOW)
                     .status()?;
                 let s2 = Command::new(REG_EXE)

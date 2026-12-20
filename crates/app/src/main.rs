@@ -607,15 +607,15 @@ impl Tele2DriveApp {
                     ui.painter().text(
                         badge_rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        "T",
+                        "G",
                         egui::FontId::proportional(15.0),
                         p.on_primary,
                     );
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(egui::RichText::new("Tele2Drive-rs").size(16.0).strong());
+                        ui.label(egui::RichText::new("GramDrive").size(16.0).strong());
                         ui.label(
-                            egui::RichText::new("v0.5 · Native Rust")
+                            egui::RichText::new("v0.7.0 · Cloud Drive")
                                 .size(11.0)
                                 .color(p.fg_muted),
                         );
@@ -854,8 +854,8 @@ impl Tele2DriveApp {
                 }
             }
             let ctx_label = match self.config.language {
-                AppLanguage::Id => "Menu klik kanan Windows Explorer (\"Upload to Tele2Drive\")",
-                AppLanguage::En => "Windows Explorer right-click menu (\"Upload to Tele2Drive\")",
+                AppLanguage::Id => "Menu klik kanan Windows Explorer (\"Upload to GramDrive\")",
+                AppLanguage::En => "Windows Explorer right-click menu (\"Upload to GramDrive\")",
             };
             if ui
                 .checkbox(&mut self.config.explorer_context_menu, ctx_label)
@@ -1849,7 +1849,7 @@ impl Tele2DriveApp {
                             id: id.clone(),
                             label: self.new_account_label.trim().to_string(),
                             api_id: self.config.api_id,
-                            channel_title: "Tele2Drive".to_string(),
+                            channel_title: "GramDrive".to_string(),
                         });
                         self.new_account_label.clear();
                         self.save_config();
@@ -2129,7 +2129,7 @@ impl Tele2DriveApp {
                 );
                 ui.label(
                     egui::RichText::new(
-                        "Tambahkan Bot Token dari @BotFather (jadikan admin di channel Tele2Drive) untuk paralelisasi transfer & kurangi FloodWait.",
+                        "Tambahkan Bot Token dari @BotFather (jadikan admin di channel GramDrive) untuk paralelisasi transfer & kurangi FloodWait.",
                     )
                     .small()
                     .weak(),
@@ -2363,11 +2363,11 @@ impl Tele2DriveApp {
                         }
                         if ui.small_button("Save as .txt").clicked()
                             && let Some(path) = rfd::FileDialog::new()
-                                .set_file_name("Tele2Drive-Recovery-Key.txt")
+                                .set_file_name("GramDrive-Recovery-Key.txt")
                                 .save_file()
                         {
                             let body = format!(
-                                "Tele2Drive-rs AES-256 Recovery Key\nKeep this file offline and secret.\n\n{code}\n"
+                                "GramDrive AES-256 Recovery Key\nKeep this file offline and secret.\n\n{code}\n"
                             );
                             match std::fs::write(&path, body) {
                                 Ok(()) => self.set_ok("Recovery Key saved to text file."),
@@ -2461,8 +2461,8 @@ impl eframe::App for Tele2DriveApp {
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let subtitle = match self.mounter.state() {
-            MountState::Mounted { drive_letter } => format!("v0.6.1 · Mounted {drive_letter}"),
-            _ => "v0.6.1 · Native Rust Cloud Drive".to_string(),
+            MountState::Mounted { drive_letter } => format!("v0.7.0 · Mounted {drive_letter}"),
+            _ => "v0.7.0 · Unlimited Cloud Drive".to_string(),
         };
         theme::render_custom_titlebar(ctx, p, &subtitle);
 
@@ -2481,7 +2481,7 @@ impl eframe::App for Tele2DriveApp {
                         ui.centered_and_justified(|ui| {
                             ui.label(
                                 egui::RichText::new(
-                                    "Drop files or folders here to upload to Tele2Drive",
+                                    "Drop files or folders here to upload to GramDrive",
                                 )
                                 .size(15.0)
                                 .strong()
@@ -2590,7 +2590,7 @@ fn setup_system_tray(
     hwnd: isize,
 ) -> Option<TrayIcon> {
     let menu = Menu::new();
-    let open_item = MenuItem::with_id(MenuId::new("open"), "Open Tele2Drive-rs", true, None);
+    let open_item = MenuItem::with_id(MenuId::new("open"), "Open GramDrive", true, None);
     let quit_item = MenuItem::with_id(MenuId::new("quit"), "Quit (Unmount && Exit)", true, None);
     let _ = menu.append(&open_item);
     let _ = menu.append(&quit_item);
@@ -2603,7 +2603,7 @@ fn setup_system_tray(
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("Tele2Drive-rs — Running in background")
+        .with_tooltip("GramDrive — Running in background")
         .with_icon(icon)
         .build()
         .ok()?;
@@ -2758,7 +2758,7 @@ fn main() -> eframe::Result<()> {
         .with_inner_size([1100.0, 740.0])
         .with_min_inner_size([820.0, 560.0])
         .with_decorations(false)
-        .with_title("Tele2Drive-rs");
+        .with_title("GramDrive");
 
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png"))
     {
@@ -2771,7 +2771,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "Tele2Drive-rs",
+        "GramDrive",
         options,
         Box::new(|cc| Ok(Box::new(Tele2DriveApp::new(cc)))),
     )

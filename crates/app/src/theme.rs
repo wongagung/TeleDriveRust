@@ -399,12 +399,12 @@ pub fn render_custom_titlebar(ctx: &egui::Context, p: Palette, status_subtitle: 
                 ui.painter().text(
                     emblem.center(),
                     egui::Align2::CENTER_CENTER,
-                    "T",
+                    "G",
                     FontId::proportional(12.0),
                     p.on_primary,
                 );
                 ui.add_space(2.0);
-                ui.label(egui::RichText::new("Tele2Drive-rs").size(13.0).strong().color(p.fg));
+                ui.label(egui::RichText::new("GramDrive").size(13.0).strong().color(p.fg));
                 ui.label(
                     egui::RichText::new(format!("· {status_subtitle}"))
                         .size(11.5)

@@ -7,11 +7,11 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 authors = ["Rama Satria Wibawa"]
-description = "Native Rust unlimited cloud drive backed by Telegram MTProto, SQLite, and WinFsp"
+description = "GramDrive — Native Rust unlimited cloud drive backed by Telegram MTProto, SQLite, and WinFsp"
 
 [workspace.dependencies]
 tokio = { version = "1", features = ["full"] }

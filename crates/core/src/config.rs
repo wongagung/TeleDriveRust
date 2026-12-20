@@ -8,7 +8,8 @@ use uuid::Uuid;
 use crate::crypto::WrappedMasterKey;
 use crate::error::{CoreError, Result};
 
-const KEYRING_SERVICE: &str = "com.tele2drive.rs";
+const KEYRING_SERVICE: &str = "com.gramdrive.app";
+const LEGACY_KEYRING_SERVICE: &str = "com.tele2drive.rs";
 const KEYRING_API_HASH_USER: &str = "telegram_api_hash";
 const KEYRING_BOT_POOL_USER: &str = "telegram_bot_pool_tokens";
 
@@ -52,7 +53,7 @@ impl AccountProfile {
             id: "default".to_string(),
             label: "Primary Account".to_string(),
             api_id: None,
-            channel_title: "Tele2Drive".to_string(),
+            channel_title: "GramDrive".to_string(),
         }
     }
 }
@@ -106,7 +107,7 @@ impl Default for AppConfig {
         Self {
             drive_letter: "T:".to_string(),
             api_id: None,
-            channel_title: "Tele2Drive".to_string(),
+            channel_title: "GramDrive".to_string(),
             encryption_enabled: false,
             wrapped_master_key: None,
             cache_limit_mb: 1024,
@@ -129,7 +130,14 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub fn default_data_dir() -> Result<PathBuf> {
-        let proj = ProjectDirs::from("com", "Tele2Drive", "tele2drive-rs")
+        // Preserve existing user data seamlessly if upgrading from Tele2Drive-rs
+        if let Some(legacy) = ProjectDirs::from("com", "Tele2Drive", "tele2drive-rs") {
+            let legacy_dir = legacy.data_local_dir().to_path_buf();
+            if legacy_dir.join("config.json").exists() || legacy_dir.join("index.db").exists() {
+                return Ok(legacy_dir);
+            }
+        }
+        let proj = ProjectDirs::from("com", "GramDrive", "GramDrive")
             .ok_or_else(|| CoreError::Config("cannot determine OS data directory".into()))?;
         let dir = proj.data_local_dir().to_path_buf();
         fs::create_dir_all(&dir)?;
@@ -198,10 +206,18 @@ impl AppConfig {
         let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_API_HASH_USER)
             .map_err(|e| CoreError::Keyring(e.to_string()))?;
         match entry.get_password() {
-            Ok(secret) => Ok(Some(secret)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(CoreError::Keyring(e.to_string())),
+            Ok(secret) => return Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(CoreError::Keyring(e.to_string())),
         }
+        // Seamless migration from legacy Tele2Drive-rs Credential Manager entry
+        if let Ok(legacy) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, KEYRING_API_HASH_USER)
+            && let Ok(secret) = legacy.get_password()
+        {
+            let _ = entry.set_password(&secret);
+            return Ok(Some(secret));
+        }
+        Ok(None)
     }
 
     pub fn delete_api_hash() -> Result<()> {
@@ -230,14 +246,21 @@ impl AppConfig {
         }
     }
 
-    /// Load Bot Pool tokens from Windows Credential Manager.
+    /// Load Bot Pool tokens from Windows Credential Manager (auto-migrating from legacy key if present).
     pub fn load_bot_pool_tokens() -> Result<Vec<String>> {
         let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_BOT_POOL_USER)
             .map_err(|e| CoreError::Keyring(e.to_string()))?;
         match entry.get_password() {
-            Ok(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
-            Err(keyring::Error::NoEntry) => Ok(Vec::new()),
-            Err(e) => Err(CoreError::Keyring(e.to_string())),
+            Ok(json) => return Ok(serde_json::from_str(&json).unwrap_or_default()),
+            Err(keyring::Error::NoEntry) => {}
+            Err(e) => return Err(CoreError::Keyring(e.to_string())),
         }
+        if let Ok(legacy) = keyring::Entry::new(LEGACY_KEYRING_SERVICE, KEYRING_BOT_POOL_USER)
+            && let Ok(json) = legacy.get_password()
+        {
+            let _ = entry.set_password(&json);
+            return Ok(serde_json::from_str(&json).unwrap_or_default());
+        }
+        Ok(Vec::new())
     }
 }

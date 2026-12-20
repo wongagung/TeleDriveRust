@@ -1,4 +1,4 @@
-name: Release Tele2Drive-rs
+name: Release GramDrive
 
 on:
   push:
@@ -36,11 +36,11 @@ jobs:
       - name: Compile Inno Setup installer
         shell: pwsh
         run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\Tele2Drive-rs.iss"
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "installer\GramDrive.iss"
       - name: Upload Release Artifacts
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/Tele2Drive-rs-Setup-*.exe
+            dist/GramDrive-Setup-*.exe
             target/release/tele2drive-app.exe

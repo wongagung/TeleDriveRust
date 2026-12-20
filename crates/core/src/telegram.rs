@@ -573,7 +573,7 @@ mod live {
                 for_import: false,
                 forum: false,
                 title: title.to_string(),
-                about: format!("Tele2Drive-rs encrypted cloud storage ({SNAPSHOT_MARKER})"),
+                about: format!("GramDrive encrypted cloud storage ({SNAPSHOT_MARKER})"),
                 geo_point: None,
                 address: None,
                 ttl_period: None,

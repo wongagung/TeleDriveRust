@@ -17,7 +17,7 @@ if (-not $iscc) {
 }
 
 Write-Host "==> Compiling Windows Installer with Inno Setup..." -ForegroundColor Cyan
-& $iscc "installer\Tele2Drive-rs.iss"
+& $iscc "installer\GramDrive.iss"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "==> Done! Installer output:" -ForegroundColor Green

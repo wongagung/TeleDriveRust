@@ -153,7 +153,7 @@ mod native {
         fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> FspResult<()> {
             out_volume_info.total_size = VIRTUAL_TOTAL_BYTES;
             out_volume_info.free_size = VIRTUAL_TOTAL_BYTES;
-            out_volume_info.set_volume_label("Tele2Drive");
+            out_volume_info.set_volume_label("GramDrive");
             Ok(())
         }
 
@@ -589,7 +589,7 @@ mod native {
 
             let mut params = VolumeParams::new();
             params
-                .filesystem_name("Tele2Drive")
+                .filesystem_name("GramDrive")
                 .sector_size(4096)
                 .sectors_per_allocation_unit(1)
                 .max_component_length(255)

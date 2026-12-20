@@ -174,7 +174,7 @@ impl BackgroundWorker {
                 let mut qr_tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 qr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-                let mut maint_channel = "Tele2Drive".to_string();
+                let mut maint_channel = "GramDrive".to_string();
                 let mut maint_cache_dir: Option<PathBuf> = None;
                 let mut maint_cache_limit_mb: u64 = 1024;
                 let mut sync_tick = tokio::time::interval(std::time::Duration::from_secs(15 * 60));
