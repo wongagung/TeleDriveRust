@@ -10,6 +10,7 @@ use crate::error::{CoreError, Result};
 
 const KEYRING_SERVICE: &str = "com.tele2drive.rs";
 const KEYRING_API_HASH_USER: &str = "telegram_api_hash";
+const KEYRING_BOT_POOL_USER: &str = "telegram_bot_pool_tokens";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AppLanguage {
@@ -91,7 +92,8 @@ pub struct AppConfig {
     pub accounts: Vec<AccountProfile>,
     /// Currently active account profile ID
     pub active_account_id: String,
-    /// Optional Telegram Bot tokens for parallel download/upload pool
+    /// Legacy field kept only for one-time migration into Windows Credential Manager.
+    #[serde(default, skip_serializing)]
     pub bot_pool_tokens: Vec<String>,
 }
 
@@ -201,6 +203,34 @@ impl AppConfig {
             .map_err(|e| CoreError::Keyring(e.to_string()))?;
         match entry.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(CoreError::Keyring(e.to_string())),
+        }
+    }
+
+    /// Store Bot Pool tokens securely in Windows Credential Manager (never plaintext in config.json).
+    pub fn store_bot_pool_tokens(tokens: &[String]) -> Result<()> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_BOT_POOL_USER)
+            .map_err(|e| CoreError::Keyring(e.to_string()))?;
+        if tokens.is_empty() {
+            match entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(e) => Err(CoreError::Keyring(e.to_string())),
+            }
+        } else {
+            let json = serde_json::to_string(tokens)?;
+            entry
+                .set_password(&json)
+                .map_err(|e| CoreError::Keyring(e.to_string()))
+        }
+    }
+
+    /// Load Bot Pool tokens from Windows Credential Manager.
+    pub fn load_bot_pool_tokens() -> Result<Vec<String>> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_BOT_POOL_USER)
+            .map_err(|e| CoreError::Keyring(e.to_string()))?;
+        match entry.get_password() {
+            Ok(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+            Err(keyring::Error::NoEntry) => Ok(Vec::new()),
             Err(e) => Err(CoreError::Keyring(e.to_string())),
         }
     }

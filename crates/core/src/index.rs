@@ -99,6 +99,14 @@ impl IndexStore {
         Ok(store)
     }
 
+    /// Switch the underlying SQLite database to another account's DB file in-place.
+    pub fn switch_database(&mut self, new_path: &Path) -> Result<()> {
+        let new_conn = Connection::open(new_path)?;
+        self.conn = new_conn;
+        self.init_schema()?;
+        Ok(())
+    }
+
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
             r#"
@@ -231,6 +239,20 @@ impl IndexStore {
             )
             .optional()?
             .ok_or_else(|| CoreError::NotFound(format!("folder {id}")))
+    }
+
+    /// Fast O(1) indexed primary-key lookup for a single file record.
+    pub fn get_file(&self, id: &str) -> Result<FileRecord> {
+        self.conn
+            .query_row(
+                "SELECT id, folder_id, name, size, sha256, mime_type, encrypted, encryption_nonce_hex,
+                        created_at, updated_at, deleted_at
+                 FROM files WHERE id = ?1",
+                params![id],
+                row_to_file,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound(format!("file {id}")))
     }
 
     pub fn find_child_folder(&self, parent_id: &str, name: &str) -> Result<Option<FolderRecord>> {
@@ -775,7 +797,7 @@ impl IndexStore {
             .into_iter()
             .map(|(k, (cnt, bytes))| (k.to_string(), cnt, bytes))
             .collect();
-        out.sort_by(|a, b| b.2.cmp(&a.2));
+        out.sort_by_key(|a| std::cmp::Reverse(a.2));
         Ok(out)
     }
 

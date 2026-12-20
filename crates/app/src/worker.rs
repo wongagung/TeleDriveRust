@@ -101,15 +101,18 @@ pub enum WorkerCommand {
     },
     SwitchSession {
         session_path: PathBuf,
+        db_path: PathBuf,
         api_id: Option<i32>,
         api_hash: Option<String>,
     },
     SignOut,
     PushSync {
         channel_title: String,
+        master_key: Option<MasterKey>,
     },
     PullSync {
         channel_title: String,
+        master_key: Option<MasterKey>,
     },
 }
 
@@ -150,6 +153,7 @@ impl BackgroundWorker {
 
             rt.block_on(async move {
                 let mut client: Option<TelegramClient> = None;
+                let mut _bot_pool = Vec::new();
                 let mut qr_polling = false;
                 let mut qr_tick = tokio::time::interval(std::time::Duration::from_secs(2));
                 qr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -171,14 +175,14 @@ impl BackgroundWorker {
                             if let Some(c) = client.as_mut()
                                 && matches!(c.auth_state().await, Ok(AuthState::Connected { .. }))
                             {
-                                if let Ok(Some(remote)) = c.pull_sync_snapshot(&maint_channel).await
+                                if let Ok(Some(remote)) = c.pull_sync_snapshot(&maint_channel, None).await
                                     && let Ok(s) = store.lock()
                                 {
                                     let _ = s.merge_snapshot(&remote);
                                 }
                                 let snap = store.lock().ok().and_then(|s| s.export_snapshot().ok());
                                 if let Some(snap) = snap {
-                                    let _ = c.push_sync_snapshot(&maint_channel, &snap).await;
+                                    let _ = c.push_sync_snapshot(&maint_channel, &snap, None).await;
                                 }
                             }
                         }
@@ -582,9 +586,8 @@ impl BackgroundWorker {
                                 continue;
                             };
                             let file_info = store.lock().ok().and_then(|s| {
+                                let rec = s.get_file(&file_id).ok()?;
                                 let parts = s.get_file_parts(&file_id).ok()?;
-                                let snap = s.export_snapshot().ok()?;
-                                let rec = snap.files.into_iter().find(|f| f.id == file_id)?;
                                 Some((rec, parts))
                             });
                             let Some((rec, parts)) = file_info else {
@@ -638,9 +641,8 @@ impl BackgroundWorker {
                                 continue;
                             };
                             let file_info = store.lock().ok().and_then(|s| {
+                                let rec = s.get_file(&file_id).ok()?;
                                 let parts = s.get_file_parts(&file_id).ok()?;
-                                let snap = s.export_snapshot().ok()?;
-                                let rec = snap.files.into_iter().find(|f| f.id == file_id)?;
                                 Some((rec, parts))
                             });
                             let Some((rec, parts)) = file_info else {
@@ -764,6 +766,7 @@ impl BackgroundWorker {
                             let active =
                                 TelegramClient::connect_bot_pool(api_id, &api_hash, &tokens).await;
                             let n = active.len();
+                            _bot_pool = active;
                             let _ = evt_tx.send(WorkerEvent::BotPoolConnected(n));
                             let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
                                 "Bot Pool active: {n}/{} bots connected in parallel.",
@@ -913,9 +916,8 @@ impl BackgroundWorker {
                                 continue;
                             };
                             let file_info = store.lock().ok().and_then(|s| {
+                                let rec = s.get_file(&file_id).ok()?;
                                 let parts = s.get_file_parts(&file_id).ok()?;
-                                let snap = s.export_snapshot().ok()?;
-                                let rec = snap.files.into_iter().find(|f| f.id == file_id)?;
                                 Some((rec, parts))
                             });
                             let Some((rec, parts)) = file_info else {
@@ -960,12 +962,21 @@ impl BackgroundWorker {
 
                         WorkerCommand::SwitchSession {
                             session_path: new_path,
+                            db_path: new_db_path,
                             api_id,
                             api_hash,
                         } => {
                             qr_polling = false;
                             client = None;
+                            _bot_pool.clear();
                             session_path = new_path;
+                            if let Ok(mut s) = store.lock()
+                                && let Err(e) = s.switch_database(&new_db_path)
+                            {
+                                let _ = evt_tx.send(WorkerEvent::StatusErr(format!(
+                                    "Failed to switch account database: {e}"
+                                )));
+                            }
                             let _ = evt_tx.send(WorkerEvent::QrCodeUpdated(None));
                             let _ = evt_tx.send(WorkerEvent::AuthUpdated(AuthState::Disconnected));
                             if let (Some(id), Some(hash)) = (api_id, api_hash) {
@@ -994,6 +1005,7 @@ impl BackgroundWorker {
                         WorkerCommand::SignOut => {
                             qr_polling = false;
                             client = None;
+                            _bot_pool.clear();
                             let _ = tokio::fs::remove_file(&session_path).await;
                             let _ = evt_tx.send(WorkerEvent::QrCodeUpdated(None));
                             let _ = evt_tx.send(WorkerEvent::AuthUpdated(AuthState::Disconnected));
@@ -1002,7 +1014,10 @@ impl BackgroundWorker {
                             ));
                         }
 
-                        WorkerCommand::PushSync { channel_title } => {
+                        WorkerCommand::PushSync {
+                            channel_title,
+                            master_key,
+                        } => {
                             let Some(c) = client.as_mut() else {
                                 let _ = evt_tx.send(WorkerEvent::StatusErr(
                                     "Connect to Telegram before syncing.".into(),
@@ -1017,10 +1032,18 @@ impl BackgroundWorker {
                                 }
                                 None => continue,
                             };
-                            match c.push_sync_snapshot(&channel_title, &snap).await {
+                            match c
+                                .push_sync_snapshot(&channel_title, &snap, master_key.as_ref())
+                                .await
+                            {
                                 Ok(msg_id) => {
+                                    let mode = if master_key.is_some() {
+                                        "encrypted AES-256-GCM"
+                                    } else {
+                                        "JSON"
+                                    };
                                     let _ = evt_tx.send(WorkerEvent::StatusOk(format!(
-                                        "SQLite index snapshot pinned to Telegram (msg #{msg_id})."
+                                        "SQLite index snapshot ({mode}) pinned to Telegram (msg #{msg_id})."
                                     )));
                                 }
                                 Err(e) => {
@@ -1029,14 +1052,20 @@ impl BackgroundWorker {
                             }
                         }
 
-                        WorkerCommand::PullSync { channel_title } => {
+                        WorkerCommand::PullSync {
+                            channel_title,
+                            master_key,
+                        } => {
                             let Some(c) = client.as_mut() else {
                                 let _ = evt_tx.send(WorkerEvent::StatusErr(
                                     "Connect to Telegram before syncing.".into(),
                                 ));
                                 continue;
                             };
-                            match c.pull_sync_snapshot(&channel_title).await {
+                            match c
+                                .pull_sync_snapshot(&channel_title, master_key.as_ref())
+                                .await
+                            {
                                 Ok(Some(remote)) => {
                                     let merge_res =
                                         store.lock().ok().map(|s| s.merge_snapshot(&remote));

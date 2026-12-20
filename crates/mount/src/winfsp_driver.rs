@@ -518,12 +518,12 @@ mod native {
             _file_name: &U16CStr,
             delete_file: bool,
         ) -> FspResult<()> {
-            if delete_file && context.is_dir {
-                if let Ok(entries) = self.backend.read_dir(&context.path)
-                    && !entries.is_empty()
-                {
-                    return Err(STATUS_DIRECTORY_NOT_EMPTY.into());
-                }
+            if delete_file
+                && context.is_dir
+                && let Ok(entries) = self.backend.read_dir(&context.path)
+                && !entries.is_empty()
+            {
+                return Err(STATUS_DIRECTORY_NOT_EMPTY.into());
             }
             context.delete_on_close.store(delete_file, Ordering::SeqCst);
             Ok(())

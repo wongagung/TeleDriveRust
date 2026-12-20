@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::crypto::{MasterKey, apply_ctr_at_offset, generate_file_nonce};
+use crate::crypto::{
+    MasterKey, apply_ctr_at_offset, decrypt_blob_gcm, encrypt_blob_gcm, generate_file_nonce,
+    is_encrypted_blob,
+};
 use crate::error::{CoreError, Result};
 use crate::index::FilePartRecord;
 use crate::sync::{DriveSnapshot, SNAPSHOT_MARKER};
@@ -127,7 +130,10 @@ pub struct UploadedFileResult {
 
 #[cfg(feature = "telegram-mtproto")]
 mod live {
+    use std::collections::HashMap;
     use std::io::Cursor;
+    use std::pin::Pin;
+    use std::task::{Context as TaskContext, Poll};
     use std::time::Instant;
 
     use grammers_client::types::{Chat, Downloadable, InputMessage};
@@ -135,9 +141,82 @@ mod live {
     use grammers_session::{PackedChat, Session};
     use sha2::{Digest, Sha256};
     use tokio::fs::File;
-    use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+    use tokio::io::{AsyncRead, AsyncSeekExt, AsyncWriteExt, ReadBuf, SeekFrom};
 
     use super::*;
+
+    /// Streaming slice reader that computes SHA-256 and applies AES-256-CTR on the fly
+    /// with constant O(1) RAM usage (never loads a 1.9 GiB part into memory!).
+    struct CryptoSliceReader {
+        file: File,
+        remaining: u64,
+        file_offset: u64,
+        master_key: Option<MasterKey>,
+        file_nonce: Option<[u8; 16]>,
+        hasher: Option<Sha256>,
+    }
+
+    impl CryptoSliceReader {
+        fn new(
+            file: File,
+            start_offset: u64,
+            length: u64,
+            master_key: Option<MasterKey>,
+            file_nonce: Option<[u8; 16]>,
+            hasher: Option<Sha256>,
+        ) -> Self {
+            Self {
+                file,
+                remaining: length,
+                file_offset: start_offset,
+                master_key,
+                file_nonce,
+                hasher,
+            }
+        }
+
+        fn into_hasher(self) -> Option<Sha256> {
+            self.hasher
+        }
+    }
+
+    impl AsyncRead for CryptoSliceReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut TaskContext<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if self.remaining == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let max_len = (self.remaining as usize).min(buf.remaining());
+            let mut sub = buf.take(max_len);
+            let before = sub.filled().len();
+            match Pin::new(&mut self.file).poll_read(cx, &mut sub) {
+                Poll::Pending => Poll::Pending,
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let read_now = sub.filled().len() - before;
+                    if read_now > 0 {
+                        let data = &mut sub.filled_mut()[before..before + read_now];
+                        if let Some(h) = self.hasher.as_mut() {
+                            h.update(&*data);
+                        }
+                        if let (Some(mk), Some(nonce)) =
+                            (self.master_key.as_ref(), self.file_nonce.as_ref())
+                            && let Err(e) = apply_ctr_at_offset(mk, nonce, self.file_offset, data)
+                        {
+                            return Poll::Ready(Err(std::io::Error::other(e.to_string())));
+                        }
+                        self.file_offset += read_now as u64;
+                        self.remaining -= read_now as u64;
+                        buf.advance(read_now);
+                    }
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+    }
 
     pub struct TelegramClient {
         client: Client,
@@ -148,6 +227,7 @@ mod live {
         password_token: Option<grammers_client::types::PasswordToken>,
         qr_2fa_password: Option<(tl::types::account::Password, Option<i32>)>,
         storage_chat: Option<PackedChat>,
+        dialog_cache: HashMap<i64, PackedChat>,
     }
 
     impl TelegramClient {
@@ -173,6 +253,7 @@ mod live {
                 password_token: None,
                 qr_2fa_password: None,
                 storage_chat: None,
+                dialog_cache: HashMap::new(),
             })
         }
 
@@ -424,6 +505,7 @@ mod live {
             .map_err(|e| CoreError::Telegram(format!("MTProto reconnect failed: {e}")))?;
             self.client = new_client;
             self.storage_chat = None;
+            self.dialog_cache.clear();
             Ok(())
         }
 
@@ -514,22 +596,13 @@ mod live {
                 (false, None, None)
             };
 
-            let mut file = File::open(local_path).await?;
-            let mut hasher = Sha256::new();
+            let mut hasher = Some(Sha256::new());
             let mut uploaded_parts = Vec::with_capacity(part_slices.len());
             let mut bytes_sent = 0u64;
             let start = Instant::now();
 
             for slice in part_slices {
                 queue.wait_if_paused(task_id).await;
-                file.seek(SeekFrom::Start(slice.offset)).await?;
-                let mut buf = vec![0u8; slice.size as usize];
-                file.read_exact(&mut buf).await?;
-                hasher.update(&buf);
-
-                if let (Some(mk), Some(nonce)) = (master_key, file_nonce.as_ref()) {
-                    apply_ctr_at_offset(mk, nonce, slice.offset, &mut buf)?;
-                }
 
                 let upload_name = if encrypted {
                     format!("{}.t2d.part{}", uuid::Uuid::new_v4(), slice.part_index)
@@ -539,16 +612,55 @@ mod live {
                     format!("{virtual_name}.part{}", slice.part_index)
                 };
 
-                // Auto-retry upload_stream up to 5 times with auto-reconnect on socket drop (e.g. os error 10054)
+                // Stream directly from disk with constant RAM (~512 KB) + auto-retry on socket drop (os error 10054)
                 let mut upload_attempts = 0u8;
                 let uploaded = loop {
-                    let mut cursor = Cursor::new(&buf);
+                    let mut file = File::open(local_path).await?;
+                    file.seek(SeekFrom::Start(slice.offset)).await?;
+                    let pass_hasher = if upload_attempts == 0 {
+                        hasher.take()
+                    } else {
+                        None
+                    };
+                    let mut reader = CryptoSliceReader::new(
+                        file,
+                        slice.offset,
+                        slice.size,
+                        master_key.cloned(),
+                        file_nonce,
+                        pass_hasher,
+                    );
                     match self
                         .client
-                        .upload_stream(&mut cursor, slice.size as usize, upload_name.clone())
+                        .upload_stream(&mut reader, slice.size as usize, upload_name.clone())
                         .await
                     {
-                        Ok(u) => break u,
+                        Ok(u) => {
+                            if let Some(h) = reader.into_hasher() {
+                                hasher = Some(h);
+                            } else if upload_attempts > 0 {
+                                // Re-hash this slice cleanly after a retry
+                                let mut hf = File::open(local_path).await?;
+                                hf.seek(SeekFrom::Start(slice.offset)).await?;
+                                let mut rem = slice.size;
+                                let mut tmp = vec![0u8; 64 * 1024];
+                                while rem > 0 {
+                                    let n = tokio::io::AsyncReadExt::read(
+                                        &mut hf,
+                                        &mut tmp[..(rem as usize).min(65536)],
+                                    )
+                                    .await?;
+                                    if n == 0 {
+                                        break;
+                                    }
+                                    if let Some(h) = hasher.as_mut() {
+                                        h.update(&tmp[..n]);
+                                    }
+                                    rem -= n as u64;
+                                }
+                            }
+                            break u;
+                        }
                         Err(e) => {
                             let err_str = e.to_string();
                             upload_attempts += 1;
@@ -633,7 +745,9 @@ mod live {
             }
 
             queue.set_status(task_id, TransferStatus::Completed);
-            let sha256 = hex::encode(hasher.finalize());
+            let sha256 = hasher
+                .map(|h| hex::encode(h.finalize()))
+                .unwrap_or_default();
 
             Ok(UploadedFileResult {
                 size: total_size,
@@ -645,7 +759,8 @@ mod live {
         }
 
         /// Download a multi-part file from Telegram to a local destination path,
-        /// decrypting AES-256-CTR on the fly if encrypted.
+        /// resolving each part's originating chat (storage channel, Saved Messages, or imported Group/Channel),
+        /// decrypting AES-256-CTR on the fly, and retrying transient socket drops.
         #[allow(clippy::too_many_arguments)]
         pub async fn download_to_local_file(
             &mut self,
@@ -657,56 +772,101 @@ mod live {
             queue: &TransferQueue,
             task_id: &str,
         ) -> Result<u64> {
-            let chat = self.ensure_storage_channel(channel_title).await?;
             let nonce = decode_optional_nonce(nonce_hex)?;
             let mut out = File::create(dest_path).await?;
             let mut total_written = 0u64;
             let start = Instant::now();
 
             for part in parts {
-                let msgs = self
-                    .client
-                    .get_messages_by_id(chat, &[part.telegram_message_id])
-                    .await
-                    .map_err(|e| CoreError::Telegram(format!("get_messages_by_id failed: {e}")))?;
-                let msg = msgs
-                    .into_iter()
-                    .flatten()
-                    .next()
-                    .ok_or_else(|| {
+                let mut part_attempts = 0u8;
+                loop {
+                    let chat = self
+                        .resolve_chat_for_part(part.telegram_channel_id, channel_title)
+                        .await?;
+                    let msgs_res = self
+                        .client
+                        .get_messages_by_id(chat, &[part.telegram_message_id])
+                        .await;
+                    let msgs = match msgs_res {
+                        Ok(m) => m,
+                        Err(e) => {
+                            let err_str = e.to_string();
+                            part_attempts += 1;
+                            if part_attempts <= 4 && is_transient_network_error(&err_str) {
+                                tokio::time::sleep(std::time::Duration::from_secs(
+                                    1u64 << part_attempts.min(4),
+                                ))
+                                .await;
+                                let _ = self.reconnect().await;
+                                continue;
+                            }
+                            return Err(CoreError::Telegram(format!(
+                                "get_messages_by_id failed: {err_str}"
+                            )));
+                        }
+                    };
+                    let msg = msgs.into_iter().flatten().next().ok_or_else(|| {
                         CoreError::NotFound(format!("telegram message {}", part.telegram_message_id))
                     })?;
-                let media = msg
-                    .media()
-                    .ok_or_else(|| CoreError::NotFound("message has no media".into()))?;
+                    let media = msg
+                        .media()
+                        .ok_or_else(|| CoreError::NotFound("message has no media".into()))?;
 
-                let mut stream = self
-                    .client
-                    .iter_download(&Downloadable::Media(media))
-                    .chunk_size(MTPROTO_CHUNK_SIZE as i32);
+                    let mut stream = self
+                        .client
+                        .iter_download(&Downloadable::Media(media))
+                        .chunk_size(MTPROTO_CHUNK_SIZE as i32);
 
-                let mut part_offset = part.offset;
-                while let Some(mut chunk) = stream
-                    .next()
-                    .await
-                    .map_err(|e| CoreError::Telegram(format!("download chunk failed: {e}")))?
-                {
-                    queue.wait_if_paused(task_id).await;
-                    if let (Some(mk), Some(n)) = (master_key, nonce.as_ref()) {
-                        apply_ctr_at_offset(mk, n, part_offset, &mut chunk)?;
+                    let mut part_offset = part.offset;
+                    out.seek(SeekFrom::Start(part.offset)).await?;
+                    let mut retry_part = false;
+
+                    loop {
+                        match stream.next().await {
+                            Ok(Some(mut chunk)) => {
+                                queue.wait_if_paused(task_id).await;
+                                if let (Some(mk), Some(n)) = (master_key, nonce.as_ref()) {
+                                    apply_ctr_at_offset(mk, n, part_offset, &mut chunk)?;
+                                }
+                                out.write_all(&chunk).await?;
+                                part_offset += chunk.len() as u64;
+                                total_written = total_written.max(part_offset);
+
+                                let elapsed = start.elapsed().as_secs_f64().max(0.001);
+                                queue.update_progress(
+                                    task_id,
+                                    total_written,
+                                    (total_written as f64 / elapsed) as u64,
+                                );
+                                if let Some(delay) = queue.throttle_delay(chunk.len()) {
+                                    tokio::time::sleep(delay).await;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => {
+                                let err_str = e.to_string();
+                                part_attempts += 1;
+                                if part_attempts <= 4
+                                    && (is_transient_network_error(&err_str)
+                                        || parse_flood_wait_seconds(&err_str).is_some())
+                                {
+                                    let wait_s = parse_flood_wait_seconds(&err_str)
+                                        .map(|w| w + 1)
+                                        .unwrap_or_else(|| 1u64 << part_attempts.min(4));
+                                    tokio::time::sleep(std::time::Duration::from_secs(wait_s)).await;
+                                    let _ = self.reconnect().await;
+                                    retry_part = true;
+                                    break;
+                                }
+                                return Err(CoreError::Telegram(format!(
+                                    "download chunk failed: {err_str}"
+                                )));
+                            }
+                        }
                     }
-                    out.write_all(&chunk).await?;
-                    part_offset += chunk.len() as u64;
-                    total_written += chunk.len() as u64;
 
-                    let elapsed = start.elapsed().as_secs_f64().max(0.001);
-                    queue.update_progress(
-                        task_id,
-                        total_written,
-                        (total_written as f64 / elapsed) as u64,
-                    );
-                    if let Some(delay) = queue.throttle_delay(chunk.len()) {
-                        tokio::time::sleep(delay).await;
+                    if !retry_part {
+                        break;
                     }
                 }
             }
@@ -798,14 +958,39 @@ mod live {
             channel_id: i64,
             fallback_title: &str,
         ) -> Result<PackedChat> {
+            if let Some(&cached) = self.dialog_cache.get(&channel_id) {
+                return Ok(cached);
+            }
+            if let Some(storage) = self.storage_chat
+                && storage.id == channel_id
+            {
+                return Ok(storage);
+            }
             let me = self
                 .client
                 .get_me()
                 .await
                 .map_err(|e| CoreError::Telegram(e.to_string()))?;
             if channel_id == me.id() {
-                return Ok(me.pack());
+                let packed = me.pack();
+                self.dialog_cache.insert(channel_id, packed);
+                return Ok(packed);
             }
+
+            // Scan dialogs once to resolve imported groups/channels and populate cache
+            let mut iter = self.client.iter_dialogs();
+            while let Some(d) = iter
+                .next()
+                .await
+                .map_err(|e| CoreError::Telegram(e.to_string()))?
+            {
+                let packed = d.chat().pack();
+                self.dialog_cache.insert(d.chat().id(), packed);
+                if d.chat().id() == channel_id {
+                    return Ok(packed);
+                }
+            }
+
             self.ensure_storage_channel(fallback_title).await
         }
 
@@ -1025,20 +1210,27 @@ mod live {
             Ok(imported)
         }
 
-        /// Upload a JSON snapshot of the SQLite index and pin it in the storage channel.
+        /// Upload a JSON snapshot of the SQLite index (encrypted with AES-256-GCM when
+        /// `master_key` is provided) and pin it in the storage channel.
         pub async fn push_sync_snapshot(
             &mut self,
             channel_title: &str,
             snapshot: &DriveSnapshot,
+            master_key: Option<&MasterKey>,
         ) -> Result<i32> {
             let chat = self.ensure_storage_channel(channel_title).await?;
-            let bytes = serde_json::to_vec(snapshot)?;
-            let mut cursor = Cursor::new(bytes);
+            let plain_bytes = serde_json::to_vec(snapshot)?;
+            let (payload, file_name) = if let Some(mk) = master_key {
+                (encrypt_blob_gcm(mk, &plain_bytes)?, "tele2drive-index.enc".to_string())
+            } else {
+                (plain_bytes, "tele2drive-index.json".to_string())
+            };
+            let mut cursor = Cursor::new(payload);
             let len = cursor.get_ref().len();
 
             let uploaded = self
                 .client
-                .upload_stream(&mut cursor, len, "tele2drive-index.json".to_string())
+                .upload_stream(&mut cursor, len, file_name)
                 .await
                 .map_err(|e| CoreError::Telegram(format!("snapshot upload failed: {e}")))?;
 
@@ -1060,10 +1252,11 @@ mod live {
             Ok(msg.id())
         }
 
-        /// Pull the pinned SQLite index snapshot from the storage channel (if present).
+        /// Pull the pinned SQLite index snapshot from the storage channel (decrypting AES-256-GCM if encrypted).
         pub async fn pull_sync_snapshot(
             &mut self,
             channel_title: &str,
+            master_key: Option<&MasterKey>,
         ) -> Result<Option<DriveSnapshot>> {
             let chat = self.ensure_storage_channel(channel_title).await?;
             let Some(pinned) = self
@@ -1089,7 +1282,18 @@ mod live {
                 bytes.extend_from_slice(&chunk);
             }
 
-            let snap: DriveSnapshot = serde_json::from_slice(&bytes)?;
+            let json_bytes = if is_encrypted_blob(&bytes) {
+                let mk = master_key.ok_or_else(|| {
+                    CoreError::Crypto(
+                        "Remote sync snapshot is encrypted — unlock Master Key first.".into(),
+                    )
+                })?;
+                decrypt_blob_gcm(mk, &bytes)?
+            } else {
+                bytes
+            };
+
+            let snap: DriveSnapshot = serde_json::from_slice(&json_bytes)?;
             Ok(Some(snap))
         }
 

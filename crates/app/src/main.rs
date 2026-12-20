@@ -43,6 +43,7 @@ enum PreviewContent {
 struct AppCloudHooks {
     cmd_tx: tokio::sync::mpsc::UnboundedSender<WorkerCommand>,
     channel_title: String,
+    encryption_enabled: bool,
     master_key: Arc<RwLock<Option<MasterKey>>>,
 }
 
@@ -89,6 +90,12 @@ impl CloudVfsHooks for AppCloudHooks {
 
     fn on_file_written(&self, folder_id: &str, file_name: &str, local_cache_path: &Path) {
         let mk = self.master_key.read().ok().and_then(|g| g.clone());
+        if self.encryption_enabled && mk.is_none() {
+            tracing::warn!(
+                "Skipping VFS upload for '{file_name}': encryption is enabled but Master Key is locked"
+            );
+            return;
+        }
         let _ = self.cmd_tx.send(WorkerCommand::UploadFile {
             folder_id: folder_id.to_string(),
             local_path: local_cache_path.to_path_buf(),
@@ -156,6 +163,14 @@ impl Tele2DriveApp {
         let mut config = AppConfig::load(&data_dir).unwrap_or_default();
         config.auto_start_windows = is_windows_autostart_enabled();
 
+        // Migrate any legacy plaintext bot_pool_tokens from config.json into Windows Credential Manager
+        if !config.bot_pool_tokens.is_empty() {
+            let _ = AppConfig::store_bot_pool_tokens(&config.bot_pool_tokens);
+            let _ = config.save(&data_dir);
+        } else if let Ok(tokens) = AppConfig::load_bot_pool_tokens() {
+            config.bot_pool_tokens = tokens;
+        }
+
         let db_path = AppConfig::db_path_for_account(&data_dir, &config.active_account_id);
         let session_path =
             AppConfig::session_path_for_account(&data_dir, &config.active_account_id);
@@ -203,6 +218,7 @@ impl Tele2DriveApp {
             let hooks = Arc::new(AppCloudHooks {
                 cmd_tx: worker.sender_clone(),
                 channel_title: config.channel_title.clone(),
+                encryption_enabled: config.encryption_enabled,
                 master_key: Arc::clone(&unlocked_master_key),
             });
             let backend = SqliteVfsBackend::with_cache_and_hooks(
@@ -313,7 +329,14 @@ impl Tele2DriveApp {
         while let Ok(watch_ev) = self.watch_rx.try_recv() {
             let folder_id = self.ensure_remote_folder(&watch_ev.remote_folder_name);
             let key = if self.config.encryption_enabled {
-                self.unlocked_master_key.read().ok().and_then(|g| g.clone())
+                let unlocked = self.unlocked_master_key.read().ok().and_then(|g| g.clone());
+                if unlocked.is_none() {
+                    self.set_err(
+                        "Auto-backup paused: AES-256 is enabled but Master Key is locked. Unlock in Security & Options.",
+                    );
+                    continue;
+                }
+                unlocked
             } else {
                 None
             };
@@ -345,7 +368,14 @@ impl Tele2DriveApp {
 
     fn queue_upload_path(&mut self, target_folder_id: &str, path: &Path) -> usize {
         let key = if self.config.encryption_enabled {
-            self.unlocked_master_key.read().ok().and_then(|g| g.clone())
+            let unlocked = self.unlocked_master_key.read().ok().and_then(|g| g.clone());
+            if unlocked.is_none() {
+                self.set_err(
+                    "Upload blocked: AES-256 encryption is enabled but Master Key is locked. Unlock it in Security & Options first.",
+                );
+                return 0;
+            }
+            unlocked
         } else {
             None
         };
@@ -401,25 +431,24 @@ impl Tele2DriveApp {
             .unwrap_or("")
             .to_lowercase();
 
-        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp") {
-            if let Ok(bytes) = std::fs::read(path)
-                && let Ok(img) = image::load_from_memory(&bytes)
-            {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let texture = ctx.load_texture(
-                    format!("preview_{file_name}"),
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.preview = Some(PreviewContent::Image {
-                    file_name: file_name.to_string(),
-                    texture,
-                    size,
-                });
-                return;
-            }
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp")
+            && let Ok(bytes) = std::fs::read(path)
+            && let Ok(img) = image::load_from_memory(&bytes)
+        {
+            let rgba = img.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+            let texture = ctx.load_texture(
+                format!("preview_{file_name}"),
+                color_img,
+                egui::TextureOptions::LINEAR,
+            );
+            self.preview = Some(PreviewContent::Image {
+                file_name: file_name.to_string(),
+                texture,
+                size,
+            });
+            return;
         }
 
         // Fallback: text preview (up to 64 KB)
@@ -479,7 +508,7 @@ impl Tele2DriveApp {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(egui::RichText::new("Tele2Drive-rs").size(16.0).strong());
                         ui.label(
-                            egui::RichText::new("v0.3 · Native Rust")
+                            egui::RichText::new("v0.5 · Native Rust")
                                 .size(11.0)
                                 .color(p.fg_muted),
                         );
@@ -666,6 +695,7 @@ impl Tele2DriveApp {
                             let hooks = Arc::new(AppCloudHooks {
                                 cmd_tx: self.worker.sender_clone(),
                                 channel_title: self.config.channel_title.clone(),
+                                encryption_enabled: self.config.encryption_enabled,
                                 master_key: Arc::clone(&self.unlocked_master_key),
                             });
                             let cache_dir = self.data_dir.join("cache");
@@ -771,14 +801,22 @@ impl Tele2DriveApp {
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if theme::primary_button(ui, p, s.push_sync).clicked() {
+                    let key = if self.config.encryption_enabled {
+                        self.unlocked_master_key.read().ok().and_then(|g| g.clone())
+                    } else {
+                        None
+                    };
                     self.worker.send(WorkerCommand::PushSync {
                         channel_title: self.config.channel_title.clone(),
+                        master_key: key,
                     });
                     self.set_ok("Pushing SQLite snapshot to Telegram...");
                 }
                 if ui.button(s.pull_sync).clicked() {
+                    let key = self.unlocked_master_key.read().ok().and_then(|g| g.clone());
                     self.worker.send(WorkerCommand::PullSync {
                         channel_title: self.config.channel_title.clone(),
+                        master_key: key,
                     });
                     self.set_ok("Pulling index snapshot from Telegram...");
                 }
@@ -886,17 +924,20 @@ impl Tele2DriveApp {
                     if ui.button(view_lbl).clicked() {
                         self.grid_view = !self.grid_view;
                     }
-                    if ui.button("Upload Folder...").clicked() {
-                        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                            let target = self.current_folder_id.clone();
-                            let n = self.queue_upload_path(&target, &dir);
+                    if ui.button("Upload Folder...").clicked()
+                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                    {
+                        let target = self.current_folder_id.clone();
+                        let n = self.queue_upload_path(&target, &dir);
+                        if n > 0 {
                             self.set_ok(format!("Queued {n} files from folder for upload..."));
                         }
                     }
-                    if ui.button(s.upload_file).clicked() {
-                        if let Some(path) = rfd::FileDialog::new().pick_file() {
-                            let target = self.current_folder_id.clone();
-                            self.queue_upload_path(&target, &path);
+                    if ui.button(s.upload_file).clicked()
+                        && let Some(path) = rfd::FileDialog::new().pick_file()
+                    {
+                        let target = self.current_folder_id.clone();
+                        if self.queue_upload_path(&target, &path) > 0 {
                             self.set_ok("Upload queued...");
                         }
                     }
@@ -1104,21 +1145,20 @@ impl Tele2DriveApp {
                     });
                 }
             });
-            if let Some((file_id, file_name, file_size, nonce_hex)) = search_download {
-                if let Some(dest_path) = rfd::FileDialog::new().set_file_name(&file_name).save_file()
-                {
-                    let key = self.unlocked_master_key.read().ok().and_then(|g| g.clone());
-                    self.worker.send(WorkerCommand::DownloadFile {
-                        file_id,
-                        file_name,
-                        file_size,
-                        nonce_hex,
-                        dest_path,
-                        channel_title: self.config.channel_title.clone(),
-                        master_key: key,
-                    });
-                    self.set_ok("Download queued...");
-                }
+            if let Some((file_id, file_name, file_size, nonce_hex)) = search_download
+                && let Some(dest_path) = rfd::FileDialog::new().set_file_name(&file_name).save_file()
+            {
+                let key = self.unlocked_master_key.read().ok().and_then(|g| g.clone());
+                self.worker.send(WorkerCommand::DownloadFile {
+                    file_id,
+                    file_name,
+                    file_size,
+                    nonce_hex,
+                    dest_path,
+                    channel_title: self.config.channel_title.clone(),
+                    master_key: key,
+                });
+                self.set_ok("Download queued...");
             }
             return;
         }
@@ -1379,20 +1419,20 @@ impl Tele2DriveApp {
             });
             self.set_ok("Loading preview...");
         }
-        if let Some((file_id, file_name, file_size, nonce_hex)) = download_req {
-            if let Some(dest_path) = rfd::FileDialog::new().set_file_name(&file_name).save_file() {
-                let key = self.unlocked_master_key.read().ok().and_then(|g| g.clone());
-                self.worker.send(WorkerCommand::DownloadFile {
-                    file_id,
-                    file_name,
-                    file_size,
-                    nonce_hex,
-                    dest_path,
-                    channel_title: self.config.channel_title.clone(),
-                    master_key: key,
-                });
-                self.set_ok("Download queued...");
-            }
+        if let Some((file_id, file_name, file_size, nonce_hex)) = download_req
+            && let Some(dest_path) = rfd::FileDialog::new().set_file_name(&file_name).save_file()
+        {
+            let key = self.unlocked_master_key.read().ok().and_then(|g| g.clone());
+            self.worker.send(WorkerCommand::DownloadFile {
+                file_id,
+                file_name,
+                file_size,
+                nonce_hex,
+                dest_path,
+                channel_title: self.config.channel_title.clone(),
+                master_key: key,
+            });
+            self.set_ok("Download queued...");
         }
     }
 
@@ -1402,19 +1442,19 @@ impl Tele2DriveApp {
         ui.horizontal(|ui| {
             ui.heading(s.watch_title);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::primary_button(ui, p, s.add_watch_folder).clicked() {
-                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        let remote_name = folder
-                            .file_name()
-                            .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "Backup".to_string());
-                        self.config
-                            .watch_folders
-                            .push(WatchFolderConfig::new(folder, remote_name));
-                        self.save_config();
-                        self.restart_watchers();
-                        self.set_ok("Watch folder added and active.");
-                    }
+                if theme::primary_button(ui, p, s.add_watch_folder).clicked()
+                    && let Some(folder) = rfd::FileDialog::new().pick_folder()
+                {
+                    let remote_name = folder
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "Backup".to_string());
+                    self.config
+                        .watch_folders
+                        .push(WatchFolderConfig::new(folder, remote_name));
+                    self.save_config();
+                    self.restart_watchers();
+                    self.set_ok("Watch folder added and active.");
                 }
             });
         });
@@ -1528,15 +1568,15 @@ impl Tele2DriveApp {
                     ui.label(egui::RichText::new(&task.file_name).strong());
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         match task.status {
-                            TransferStatus::Active | TransferStatus::Queued => {
-                                if ui.small_button("Pause").clicked() {
-                                    self.transfers.pause(&task.id);
-                                }
+                            TransferStatus::Active | TransferStatus::Queued
+                                if ui.small_button("Pause").clicked() =>
+                            {
+                                self.transfers.pause(&task.id);
                             }
-                            TransferStatus::Paused => {
-                                if theme::primary_button(ui, p, "Resume").clicked() {
-                                    self.transfers.resume(&task.id);
-                                }
+                            TransferStatus::Paused
+                                if theme::primary_button(ui, p, "Resume").clicked() =>
+                            {
+                                self.transfers.resume(&task.id);
                             }
                             _ => {}
                         }
@@ -1617,20 +1657,27 @@ impl Tele2DriveApp {
                     }
                 });
 
-                if let Some(acc_id) = switch_to {
-                    if acc_id != self.config.active_account_id {
-                        self.config.active_account_id = acc_id.clone();
-                        self.save_config();
-                        let new_session =
-                            AppConfig::session_path_for_account(&self.data_dir, &acc_id);
-                        let (api_id, api_hash) = self.current_credentials();
-                        self.worker.send(WorkerCommand::SwitchSession {
-                            session_path: new_session,
-                            api_id,
-                            api_hash,
-                        });
-                        self.set_ok("Switched Telegram account profile.");
-                    }
+                if let Some(acc_id) = switch_to
+                    && acc_id != self.config.active_account_id
+                {
+                    self.config.active_account_id = acc_id.clone();
+                    self.save_config();
+                    self.current_folder_id = IndexStore::ROOT_FOLDER_ID.to_string();
+                    self.folder_breadcrumb = vec![(
+                        IndexStore::ROOT_FOLDER_ID.to_string(),
+                        "Drive Root".to_string(),
+                    )];
+                    let new_session =
+                        AppConfig::session_path_for_account(&self.data_dir, &acc_id);
+                    let new_db = AppConfig::db_path_for_account(&self.data_dir, &acc_id);
+                    let (api_id, api_hash) = self.current_credentials();
+                    self.worker.send(WorkerCommand::SwitchSession {
+                        session_path: new_session,
+                        db_path: new_db,
+                        api_id,
+                        api_hash,
+                    });
+                    self.set_ok("Switched Telegram account & SQLite database.");
                 }
             });
 
@@ -1898,8 +1945,10 @@ impl Tele2DriveApp {
                             .bot_pool_tokens
                             .push(self.new_bot_token.trim().to_string());
                         self.new_bot_token.clear();
-                        self.save_config();
-                        self.set_ok("Bot added to accelerator pool.");
+                        match AppConfig::store_bot_pool_tokens(&self.config.bot_pool_tokens) {
+                            Ok(()) => self.set_ok("Bot token saved securely to Windows Credential Manager."),
+                            Err(e) => self.set_err(e.to_string()),
+                        }
                     }
                     if !self.config.bot_pool_tokens.is_empty()
                         && ui.button("Connect Bot Pool").clicked()
@@ -1933,7 +1982,7 @@ impl Tele2DriveApp {
                 }
                 if let Some(i) = remove_bot {
                     self.config.bot_pool_tokens.remove(i);
-                    self.save_config();
+                    let _ = AppConfig::store_bot_pool_tokens(&self.config.bot_pool_tokens);
                 }
             });
         });
@@ -1999,18 +2048,18 @@ impl Tele2DriveApp {
                 ui.horizontal(|ui| {
                     ui.label("Unlock Password:");
                     ui.add(egui::TextEdit::singleline(&mut self.enc_password_input).password(true));
-                    if ui.button("Unlock").clicked() {
-                        if let Some(wrapped) = &self.config.wrapped_master_key {
-                            match wrapped.unwrap(&self.enc_password_input) {
-                                Ok(key) => {
-                                    if let Ok(mut guard) = self.unlocked_master_key.write() {
-                                        *guard = Some(key);
-                                    }
-                                    self.enc_password_input.clear();
-                                    self.set_ok("Master key unlocked.");
+                    if ui.button("Unlock").clicked()
+                        && let Some(wrapped) = &self.config.wrapped_master_key
+                    {
+                        match wrapped.unwrap(&self.enc_password_input) {
+                            Ok(key) => {
+                                if let Ok(mut guard) = self.unlocked_master_key.write() {
+                                    *guard = Some(key);
                                 }
-                                Err(e) => self.set_err(e.to_string()),
+                                self.enc_password_input.clear();
+                                self.set_ok("Master key unlocked.");
                             }
+                            Err(e) => self.set_err(e.to_string()),
                         }
                     }
                 });
@@ -2098,8 +2147,8 @@ impl eframe::App for Tele2DriveApp {
         let hovering_files = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         let subtitle = match self.mounter.state() {
-            MountState::Mounted { drive_letter } => format!("v0.4.1 · Mounted {drive_letter}"),
-            _ => "v0.4.1 · Native Rust Cloud Drive".to_string(),
+            MountState::Mounted { drive_letter } => format!("v0.5.0 · Mounted {drive_letter}"),
+            _ => "v0.5.0 · Native Rust Cloud Drive".to_string(),
         };
         theme::render_custom_titlebar(ctx, p, &subtitle);
 
@@ -2261,8 +2310,8 @@ fn setup_system_tray(
                     break;
                 }
             }
-            if let Ok(ev) = tray_rx.try_recv() {
-                if matches!(
+            if let Ok(ev) = tray_rx.try_recv()
+                && matches!(
                     ev,
                     TrayIconEvent::Click {
                         button: MouseButton::Left,
@@ -2272,9 +2321,9 @@ fn setup_system_tray(
                         button: MouseButton::Left,
                         ..
                     }
-                ) {
-                    restore_native_window(hwnd, &ctx);
-                }
+                )
+            {
+                restore_native_window(hwnd, &ctx);
             }
             std::thread::sleep(std::time::Duration::from_millis(60));
         }

@@ -45,13 +45,16 @@ pub trait VirtualFsBackend: Send + Sync {
     fn commit_written_file(&self, virtual_path: &str, staged_path: &Path) -> Result<VfsMetadata>;
 }
 
+type StreamChunkKey = (String, u64);
+type StreamCache = Arc<Mutex<Vec<(StreamChunkKey, Vec<u8>)>>>;
+
 /// SQLite + local cache + on-demand 512 KB range-streaming virtual filesystem engine.
 #[derive(Clone)]
 pub struct SqliteVfsBackend {
     store: Arc<Mutex<IndexStore>>,
     cache_dir: PathBuf,
     hooks: Option<Arc<dyn CloudVfsHooks>>,
-    stream_cache: Arc<Mutex<Vec<((String, u64), Vec<u8>)>>>,
+    stream_cache: StreamCache,
 }
 
 impl SqliteVfsBackend {

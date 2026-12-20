@@ -15,15 +15,27 @@ struct GithubRelease {
     html_url: String,
 }
 
-/// Check GitHub Releases for a newer version without adding extra HTTP crate bloat.
+/// Check GitHub Releases for a newer version using the system curl binary.
 pub async fn check_github_update(repo: &str, current_version: &str) -> Result<Option<UpdateInfo>> {
     if repo.trim().is_empty() || !repo.contains('/') {
         return Ok(None);
     }
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
 
-    let mut cmd = tokio::process::Command::new("curl.exe");
-    cmd.args(["-fsSL", "--max-time", "8", "-H", "User-Agent: Tele2Drive-rs", &url]);
+    #[cfg(target_os = "windows")]
+    let curl_bin = r"C:\Windows\System32\curl.exe";
+    #[cfg(not(target_os = "windows"))]
+    let curl_bin = "curl";
+
+    let mut cmd = tokio::process::Command::new(curl_bin);
+    cmd.args([
+        "-fsSL",
+        "--max-time",
+        "8",
+        "-H",
+        "User-Agent: Tele2Drive-rs",
+        &url,
+    ]);
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -37,6 +49,11 @@ pub async fn check_github_update(repo: &str, current_version: &str) -> Result<Op
 
     let release: GithubRelease = serde_json::from_slice(&output.stdout)
         .map_err(|e| CoreError::Config(format!("invalid GitHub release JSON: {e}")))?;
+
+    // Strict URL origin validation before surfacing link to UI
+    if !release.html_url.starts_with("https://github.com/") {
+        return Ok(None);
+    }
 
     let latest = release.tag_name.trim_start_matches('v').to_string();
     let current = current_version.trim_start_matches('v');
@@ -67,8 +84,8 @@ mod tests {
 
     #[test]
     fn semver_comparison() {
-        assert_eq!(compare_semver("0.4.0", "0.3.1"), std::cmp::Ordering::Greater);
-        assert_eq!(compare_semver("0.4.0", "0.4.0"), std::cmp::Ordering::Equal);
-        assert_eq!(compare_semver("0.3.9", "0.4.0"), std::cmp::Ordering::Less);
+        assert_eq!(compare_semver("0.5.0", "0.4.1"), std::cmp::Ordering::Greater);
+        assert_eq!(compare_semver("0.5.0", "0.5.0"), std::cmp::Ordering::Equal);
+        assert_eq!(compare_semver("0.3.9", "0.5.0"), std::cmp::Ordering::Less);
     }
 }

@@ -128,6 +128,44 @@ pub fn apply_ctr_at_offset(
     Ok(())
 }
 
+const GCM_BLOB_MAGIC: &[u8; 8] = b"T2DENC1\0";
+
+/// Encrypt an arbitrary byte payload (such as the sync index snapshot) with AES-256-GCM.
+/// Output format: `b"T2DENC1\0" || 12-byte nonce || ciphertext+tag`.
+pub fn encrypt_blob_gcm(master_key: &MasterKey, plaintext: &[u8]) -> Result<Vec<u8>> {
+    let mut nonce_bytes = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let cipher = Aes256Gcm::new_from_slice(master_key.as_bytes())
+        .map_err(|e| CoreError::Crypto(format!("invalid master key: {e}")))?;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|e| CoreError::Crypto(format!("GCM encrypt failed: {e}")))?;
+    let mut out = Vec::with_capacity(GCM_BLOB_MAGIC.len() + nonce_bytes.len() + ciphertext.len());
+    out.extend_from_slice(GCM_BLOB_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Check whether a byte slice is an encrypted `T2DENC1` AES-256-GCM blob.
+pub fn is_encrypted_blob(data: &[u8]) -> bool {
+    data.len() > GCM_BLOB_MAGIC.len() + 12 && &data[..8] == GCM_BLOB_MAGIC
+}
+
+/// Decrypt a `T2DENC1` AES-256-GCM blob produced by `encrypt_blob_gcm`.
+pub fn decrypt_blob_gcm(master_key: &MasterKey, data: &[u8]) -> Result<Vec<u8>> {
+    if !is_encrypted_blob(data) {
+        return Err(CoreError::Crypto("invalid encrypted blob header".into()));
+    }
+    let nonce = Nonce::from_slice(&data[8..20]);
+    let ciphertext = &data[20..];
+    let cipher = Aes256Gcm::new_from_slice(master_key.as_bytes())
+        .map_err(|e| CoreError::Crypto(format!("invalid master key: {e}")))?;
+    cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| CoreError::Crypto("failed to decrypt snapshot (wrong master key?)".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,5 +202,18 @@ mod tests {
         let mut slice = ciphertext[offset..end].to_vec();
         apply_ctr_at_offset(&key, &nonce, offset as u64, &mut slice).unwrap();
         assert_eq!(slice, plaintext[offset..end]);
+    }
+
+    #[test]
+    fn gcm_blob_roundtrip_and_tamper_detection() {
+        let key = MasterKey::generate();
+        let data = b"{\"version\":1,\"files\":[]}";
+        let enc = encrypt_blob_gcm(&key, data).unwrap();
+        assert!(is_encrypted_blob(&enc));
+        let dec = decrypt_blob_gcm(&key, &enc).unwrap();
+        assert_eq!(dec, data);
+
+        let wrong_key = MasterKey::generate();
+        assert!(decrypt_blob_gcm(&wrong_key, &enc).is_err());
     }
 }
